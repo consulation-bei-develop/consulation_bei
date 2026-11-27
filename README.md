@@ -51,6 +51,6 @@ python tools\sync_harmony_assets.py
 
 完整设计手册在团队的私有仓库里。代码注释中的 `RE-24`、`DA-30` 这类编号就是手册条目编号。
 
-## 第三方组件
+## 许可证
 
-主要依赖（各自的许可见其仓库）：sherpa-onnx（Apache-2.0）、SQLite3 Multiple Ciphers（MIT）、quickjs-ng（MIT）、nlohmann/json（MIT）、compose-cupertino（Apache-2.0）、Google ML Kit 中文文字识别（ML Kit 条款）。模型：pyannote segmentation-3.0（MIT）、3D-Speaker 声纹模型、流式 Paraformer 三语识别模型。
+项目原创内容采用 BSD 3-Clause。有上游来源的材料沿用各自的上游许可。参见[许可证全文](LICENSE)与[第三方许可及归属](THIRD_PARTY_NOTICES.md)。
