@@ -1,6 +1,8 @@
 # 第三方许可与归属
 
-本仓库采用复合许可：项目原创内容采用 [BSD 3-Clause](LICENSE)，下表列出的上游材料沿用各自的上游许可。
+本仓库采用复合许可：项目原创内容采用 [BSD 3-Clause](LICENSE)，下表列出的上游材料沿用各自的上游许可。分发上游材料及其改编时，按相应许可保留版权声明、许可全文和适用的 NOTICE。
+
+Original material in this repository with no upstream source is licensed under the [BSD 3-Clause License](LICENSE). Material from upstream sources remains subject to its respective upstream terms, as listed below.
 
 ## 适用范围速查
 
