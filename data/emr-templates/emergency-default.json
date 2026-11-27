@@ -1,0 +1,81 @@
+{
+  "id": "emergency-default",
+  "name": "急诊病历（默认）",
+  "version": 1,
+  "_comment": "EM-1 / EM-6：段落顺序、标题、是否必填（UI-54 完整性检查）。key 与 bubble.section 对应。 lines = 输入框默认行数（UI-76）。",
+  "sections": [
+    {
+      "key": "visitTime",
+      "title": "就诊时间",
+      "required": true,
+      "lines": 1
+    },
+    {
+      "key": "informant",
+      "title": "病史陈述者及可靠程度",
+      "required": false,
+      "lines": 1
+    },
+    {
+      "key": "chiefComplaint",
+      "title": "主诉",
+      "required": true,
+      "maxChars": 20,
+      "lines": 2
+    },
+    {
+      "key": "presentIllness",
+      "title": "现病史",
+      "required": true,
+      "lines": 8
+    },
+    {
+      "key": "pastHistory",
+      "title": "既往史",
+      "required": true,
+      "lines": 4
+    },
+    {
+      "key": "allergy",
+      "title": "过敏史",
+      "required": true,
+      "lines": 2
+    },
+    {
+      "key": "personalHistory",
+      "title": "个人史/婚育史",
+      "required": false,
+      "lines": 3
+    },
+    {
+      "key": "physicalExam",
+      "title": "体格检查",
+      "required": true,
+      "lines": 6
+    },
+    {
+      "key": "auxExam",
+      "title": "辅助检查",
+      "required": false,
+      "lines": 5
+    },
+    {
+      "key": "diagnosis",
+      "title": "初步诊断",
+      "required": true,
+      "lines": 3
+    },
+    {
+      "key": "plan",
+      "title": "处理意见",
+      "required": true,
+      "lines": 5
+    },
+    {
+      "key": "communication",
+      "title": "医患沟通记录",
+      "required": false,
+      "lines": 4
+    }
+  ]
+}

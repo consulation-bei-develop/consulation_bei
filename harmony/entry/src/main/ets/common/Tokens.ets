@@ -1,0 +1,43 @@
+// 自动生成：tools/gen_tokens.py（来源 data/design-tokens.json），勿手改
+export class Tokens {
+  static readonly accent: string = '#0A84FF';
+  static readonly accentAi: string = '#5E5CE6';
+  static readonly background: string = '#F2F2F7';
+  static readonly surface: string = '#FFFFFF';
+  static readonly label: string = '#1C1C1E';
+  static readonly secondaryLabel: string = '#6C6C70';
+  static readonly separator: string = '#D1D1D6';
+  static readonly greyed: string = '#AEAEB2';
+  static readonly danger: string = '#FF3B30';
+  static readonly newDiscard: string = '#8E8E93';
+  static readonly newSave: string = '#34C759';
+  static readonly recording: string = '#FF3B30';
+  static readonly roleDoctor: string = '#1E6FD9';
+  static readonly roleNurse: string = '#0FA3A3';
+  static readonly rolePatient: string = '#8E44AD';
+  static readonly roleFamily: string = '#8D6E63';
+  static readonly roleOther: string = '#8E8E93';
+  static readonly roleNumbered: string[] = ['#5B6B7F', '#7A6A58', '#4F7A6A', '#6B5B7F', '#7F5B5B', '#5B7F7A'];
+  static readonly green: string[] = ['#FFFFFF', '#EAF7EC', '#D5F0D9', '#BFE8C5', '#A8E0B1', '#90D69C', '#77CC87', '#5DBF71', '#43AE5B', '#2E9A48', '#1E8536'];
+  static readonly orange: string[] = ['#FFFFFF', '#FFF1E6', '#FFE3CC', '#FFD4B2', '#FFC499', '#FFB37F', '#FFA166', '#FF8E4D', '#FF7A33', '#F9651A', '#EE5000'];
+  static readonly radiusCard: number = 16;
+  static readonly radiusBubble: number = 14;
+  static readonly radiusButton: number = 12;
+  static readonly radiusSheet: number = 20;
+  static readonly spacingXs: number = 4;
+  static readonly spacingS: number = 8;
+  static readonly spacingM: number = 12;
+  static readonly spacingL: number = 16;
+  static readonly spacingXl: number = 24;
+  static readonly fontCaption: number = 12;
+  static readonly fontFootnote: number = 13;
+  static readonly fontBody: number = 16;
+  static readonly fontHeadline: number = 17;
+  static readonly fontTitle: number = 20;
+  static readonly motionColorFadeMs: number = 300;
+  static readonly motionFlowCycleMs: number = 3000;
+  static readonly motionToastMs: number = 4000;
+  static readonly layoutTranscriptWeight: number = 6;
+  static readonly layoutBubbleWeight: number = 4;
+  static readonly layoutTopButtonMinHeight: number = 52;
+}

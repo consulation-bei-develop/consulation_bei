@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "_comment": "AR-60、DA-30：端侧识别与分角色模型清单。mirrors 依次尝试；文件逐个下载到 App 私有目录 models/<id>/。",
+  "mirrors": [
+    "https://hf-mirror.com",
+    "https://huggingface.co"
+  ],
+  "models": [
+    {
+      "id": "paraformer-trilingual",
+      "name": "流式识别：普通话 / 粤语 / 英语",
+      "kind": "online-paraformer",
+      "repo": "csukuangfj/sherpa-onnx-streaming-paraformer-trilingual-zh-cantonese-en",
+      "files": {
+        "encoder": "encoder.int8.onnx",
+        "decoder": "decoder.int8.onnx",
+        "tokens": "tokens.txt"
+      },
+      "approxMB": 240
+    },
+    {
+      "id": "speaker-3dspeaker",
+      "name": "说话人区分（3D-Speaker）",
+      "kind": "speaker-embedding",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+      "files": {
+        "model": "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+      },
+      "approxMB": 38
+    },
+    {
+      "id": "segmentation-pyannote",
+      "name": "说话人分段（pyannote segmentation-3.0，AI 赋能模式分角色用）",
+      "kind": "speaker-segmentation",
+      "repo": "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0",
+      "files": {
+        "model": "model.int8.onnx"
+      },
+      "approxMB": 2
+    }
+  ]
+}

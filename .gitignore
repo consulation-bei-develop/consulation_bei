@@ -1,0 +1,21 @@
+# 构建产物
+/build/
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+harmony/**/build/
+harmony/**/oh_modules/
+harmony/.hvigor/
+harmony/local.properties
+# 识别库与模型（体积大，用 tools/fetch-sherpa.ps1 拉取）
+android/app/src/main/jniLibs/
+harmony/entry/libs/
+*.onnx
+harmony/entry/src/main/resources/rawfile/
+dist/
+# 设计手册在单独的私有仓库（docs/ 自身是另一个 git 仓库）
+docs/
+*.apk
+.claude/

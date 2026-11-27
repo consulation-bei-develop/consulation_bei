@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "_comment": "UI-38：两条腿共用的设计令牌。tools/gen_tokens.py 生成 Kotlin 与 ArkTS 常量。",
+  "color": {
+    "accent": "#0A84FF",
+    "accentAi": "#5E5CE6",
+    "background": "#F2F2F7",
+    "surface": "#FFFFFF",
+    "label": "#1C1C1E",
+    "secondaryLabel": "#6C6C70",
+    "separator": "#D1D1D6",
+    "greyed": "#AEAEB2",
+    "danger": "#FF3B30",
+    "newDiscard": "#8E8E93",
+    "newSave": "#34C759",
+    "recording": "#FF3B30",
+    "roleDoctor": "#1E6FD9",
+    "roleNurse": "#0FA3A3",
+    "rolePatient": "#8E44AD",
+    "roleFamily": "#8D6E63",
+    "roleOther": "#8E8E93",
+    "roleNumbered": ["#5B6B7F", "#7A6A58", "#4F7A6A", "#6B5B7F", "#7F5B5B", "#5B7F7A"]
+  },
+  "greenScale": ["#FFFFFF", "#EAF7EC", "#D5F0D9", "#BFE8C5", "#A8E0B1", "#90D69C", "#77CC87", "#5DBF71", "#43AE5B", "#2E9A48", "#1E8536"],
+  "orangeScale": ["#FFFFFF", "#FFF1E6", "#FFE3CC", "#FFD4B2", "#FFC499", "#FFB37F", "#FFA166", "#FF8E4D", "#FF7A33", "#F9651A", "#EE5000"],
+  "radius": { "card": 16, "bubble": 14, "button": 12, "sheet": 20 },
+  "spacing": { "xs": 4, "s": 8, "m": 12, "l": 16, "xl": 24 },
+  "font": { "caption": 12, "footnote": 13, "body": 16, "headline": 17, "title": 20 },
+  "motion": { "colorFadeMs": 300, "flowCycleMs": 3000, "toastMs": 4000 },
+  "layout": { "transcriptWeight": 6, "bubbleWeight": 4, "topButtonMinHeight": 52 }
+}

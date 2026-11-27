@@ -1,0 +1,63 @@
+{
+  "id": "emergency-brief",
+  "name": "急诊病历（简版）",
+  "version": 1,
+  "sections": [
+    {
+      "key": "visitTime",
+      "title": "就诊时间",
+      "required": true,
+      "lines": 1
+    },
+    {
+      "key": "chiefComplaint",
+      "title": "主诉",
+      "required": true,
+      "maxChars": 20,
+      "lines": 2
+    },
+    {
+      "key": "presentIllness",
+      "title": "现病史",
+      "required": true,
+      "lines": 8
+    },
+    {
+      "key": "pastHistory",
+      "title": "既往史",
+      "required": true,
+      "lines": 4
+    },
+    {
+      "key": "allergy",
+      "title": "过敏史",
+      "required": true,
+      "lines": 2
+    },
+    {
+      "key": "physicalExam",
+      "title": "查体",
+      "required": true,
+      "lines": 6
+    },
+    {
+      "key": "auxExam",
+      "title": "辅助检查",
+      "required": false,
+      "lines": 5
+    },
+    {
+      "key": "diagnosis",
+      "title": "诊断",
+      "required": true,
+      "lines": 3
+    },
+    {
+      "key": "plan",
+      "title": "处理",
+      "required": true,
+      "lines": 5
+    }
+  ],
+  "_comment": " lines = 输入框默认行数（UI-76）。"
+}

@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "狈助手主模块",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libbei.so": "file:./src/main/cpp/types/libbei"
+  }
+}

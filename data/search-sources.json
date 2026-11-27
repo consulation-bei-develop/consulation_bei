@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "_comment": "QS-19 / QS-22：按档次置顶的来源；{q} 为已编码关键词。engines 为普通结果页的搜索引擎（QS-20 可在设置里选）。",
+  "engines": [
+    { "id": "bing", "name": "必应", "url": "https://cn.bing.com/search?q={q}" },
+    { "id": "baidu", "name": "百度", "url": "https://www.baidu.com/s?wd={q}" },
+    { "id": "sogou", "name": "搜狗", "url": "https://www.sogou.com/web?query={q}" }
+  ],
+  "defaultEngine": "bing",
+  "pinned": [
+    { "tier": 1, "name": "默沙东诊疗手册", "url": "https://www.msdmanuals.cn/professional/searchresults?query={q}" },
+    { "tier": 1, "name": "UpToDate", "url": "https://www.uptodate.com/contents/search?search={q}" },
+    { "tier": 1, "name": "国家卫健委", "url": "https://cn.bing.com/search?q={q}+site%3Anhc.gov.cn" },
+    { "tier": 1, "name": "药品说明书（国家药监局）", "url": "https://cn.bing.com/search?q={q}+site%3Anmpa.gov.cn" },
+    { "tier": 2, "name": "PubMed", "url": "https://pubmed.ncbi.nlm.nih.gov/?term={q}" },
+    { "tier": 2, "name": "中华医学期刊网", "url": "https://cn.bing.com/search?q={q}+site%3Ayiigle.com" }
+  ]
+}

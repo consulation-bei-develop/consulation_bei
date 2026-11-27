@@ -1,0 +1,8 @@
+{
+  "string": [
+    { "name": "app_name", "value": "狈助手" },
+    { "name": "module_desc", "value": "急诊问诊助手" },
+    { "name": "perm_mic", "value": "问诊录音与语音转写" },
+    { "name": "perm_bg", "value": "锁屏和切到后台时继续录音" }
+  ]
+}
