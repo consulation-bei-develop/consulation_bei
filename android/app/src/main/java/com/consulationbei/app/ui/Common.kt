@@ -35,6 +35,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import com.consulationbei.app.core.WritingStatus
 import com.consulationbei.app.ui.theme.Tokens
 import io.github.alexzhirkevich.cupertino.CupertinoButton
 import io.github.alexzhirkevich.cupertino.CupertinoButtonDefaults
@@ -163,4 +164,15 @@ fun Panel(title: String, onBack: () -> Unit, buttons: @Composable () -> Unit = {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) { buttons() }
     }
+}
+@Composable
+fun WritingOpening(job: WritingStatus?, modifier: Modifier = Modifier) {
+    job ?: return
+    val message = when (job.state) {
+        "started" -> job.text
+        "failed" -> job.text.ifBlank { "代写未生成正文，可重试。" }
+        "timeout" -> "代写未在 6 秒内出字，可重试。"
+        else -> return
+    }
+    Txt(message, color = if (job.state == "started") Tokens.label else Tokens.secondaryLabel, modifier = modifier)
 }

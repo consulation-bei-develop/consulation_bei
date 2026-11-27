@@ -143,7 +143,7 @@ json Evidence::manifest(const json& ranges) {
   return {{"ranges", ranges}, {"segments", segs}, {"manifestSha256", all.hex()}, {"createdAt", now_ms()}};
 }
 
-bool Evidence::clip(int64_t fromMs, int64_t toMs, std::vector<int16_t>& out, int& rate) {
+bool Evidence::clip(int64_t fromMs, int64_t toMs, std::vector<int16_t>& out, int& rate, bool preserveTimeline) {
   out.clear();
   rate = kRate;
   if (toMs <= fromMs) return false;
@@ -160,15 +160,24 @@ bool Evidence::clip(int64_t fromMs, int64_t toMs, std::vector<int16_t>& out, int
       segs.push_back(std::move(r));
     }
   }
+  bool hasSamples = false;
   for (auto& s : segs) {
     int64_t segEnd = s.startMs + s.samples * 1000 / kRate;
     int64_t a = std::max(fromMs, s.startMs), b = std::min(toMs, segEnd);
     if (b <= a) continue;
     size_t i0 = (size_t)((a - s.startMs) * kRate / 1000), i1 = (size_t)((b - s.startMs) * kRate / 1000);
     i1 = std::min(i1, s.pcm.size());
-    if (i0 < i1) out.insert(out.end(), s.pcm.begin() + (long)i0, s.pcm.begin() + (long)i1);
+    if (i0 >= i1) continue;
+    if (preserveTimeline) {
+      if (!hasSamples) out.resize((size_t)((toMs - fromMs) * kRate / 1000));
+      size_t offset = (size_t)((a - fromMs) * kRate / 1000);
+      std::copy_n(s.pcm.begin() + i0, i1 - i0, out.begin() + offset);
+    } else {
+      out.insert(out.end(), s.pcm.begin() + i0, s.pcm.begin() + i1);
+    }
+    hasSamples = true;
   }
-  return !out.empty();
+  return hasSamples;
 }
 
 }  // namespace bei

@@ -204,6 +204,8 @@ void Engine::startEncounter(int64_t at) {
   utts_ = json::array();
   pending_.clear();
   spans_.clear();
+  lastDiarCount_ = 0;
+  lastDiarRun_ = 0;
   splitSuggestion_ = nullptr;
   persist();
 }
@@ -522,6 +524,11 @@ json Engine::snapshot() {
           {"images", images},
           {"marks", enc_["marks"]},
           {"documents", enc_["documents"]},
+          {"writing", [&] {
+             json visible = json::object();
+             for (const auto& job : writing_) if (job["encounter"] == enc_["id"]) visible[job["kind"].get<std::string>()] = job;
+             return visible;
+           }()},
           {"instructionLog", enc_["instructionLog"]},
           {"emr", {{"template", tpl.value("id", "")}, {"templateName", tpl.value("name", "")}, {"sections", emr::sectionsView(enc_["emr"], tpl)}}},
           {"split", {{"suggestion", splitSuggestion_}, {"last", lastSplit_}}},
@@ -548,6 +555,39 @@ void Engine::toAgent(const json& ev) {
   json e = ev;
   e["encounterId"] = enc_["id"];
   agent_.dispatch(e);
+}
+
+json Engine::beginWriting(const std::string& kind) {
+  for (auto& job : writing_) {
+    if (job["encounter"] == enc_["id"] && job["kind"] == kind && kind != "instruction" &&
+        (job["state"] == "pending" || job["state"] == "started")) job["state"] = "superseded";
+  }
+  std::string id = new_id("write");
+  int64_t started = now_ms();
+  writing_.push_back({{"id", id}, {"encounter", enc_["id"]}, {"kind", kind}, {"startedAt", started}, {"state", "pending"}, {"text", ""}});
+  return {{"writeId", id}, {"deadline", started + 6000}};
+}
+
+bool Engine::updateWriting(const std::string& id, const std::string& text, const std::string& state) {
+  if (id.empty()) return true; // 兼容旧 agent 结果
+  for (auto& job : writing_) {
+    if (job["id"] != id || job["encounter"] != enc_["id"]) continue;
+    std::string current = job.value("state", "");
+    if (current != "pending" && current != "started") return false;
+    if (state != "keyword" && state != "failed" && !job.contains("firstMs")) {
+      int64_t elapsed = now_ms() - job["startedAt"].get<int64_t>();
+      if (elapsed >= 6000) return false;
+      if (!text.empty()) {
+        job["firstMs"] = elapsed;
+        store_.audit("writing.first", {{"kind", job["kind"]}, {"elapsedMs", elapsed}});
+      } else if (state == "started") return false;
+    }
+    if (state == "started") job["text"] = text;
+    if (state == "done" || state == "keyword") job["text"] = "";
+    job["state"] = state;
+    return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------- 录音与识别
@@ -618,8 +658,10 @@ void Engine::onFinal(const std::string& text, int64_t start, int64_t end, int sp
   sp.enc = enc_["id"];
   sp.pcmStart = anchor;
   sp.pcmEnd = end;
+  sp.draftText = text;
   sp.stage = second ? "review" : "draft";
   sp.reviewArmed = reviewArmed;
+  sp.groupReview = reviewArmed && gw_.sttReviewGroupsWindows();
   sp.told = false;
   if (!enc_.contains("spans") || !enc_["spans"].is_object()) enc_["spans"] = json::object();
   enc_["spans"][uid] = {{"stage", sp.stage}, {"version", sp.version}, {"pcmStart", sp.pcmStart}, {"pcmEnd", sp.pcmEnd}};
@@ -637,7 +679,8 @@ void Engine::onFinal(const std::string& text, int64_t start, int64_t end, int sp
             json{{"chars", (int)utf8_length(text)}, {"elapsed", (int)std::max<int64_t>(0, now - anchor)}, {"version", sp.version}, {"stage", sp.stage}}, "H5");
   // #endregion
   if (gw_.sttReady() && now < anchor + 3000) requestSpanStt(spans_.back(), "stt", anchor + 3000);
-  if (sp.reviewArmed && now < anchor + 8000) requestSpanStt(spans_.back(), "stt-review", anchor + 8000);
+  if (sp.groupReview) requestGroupedReviews(now_ms());
+  else if (sp.reviewArmed && now < anchor + 8000) requestSpanStt(spans_.back(), "stt-review", anchor + 8000);
 }
 
 std::string Engine::addUtterance(const std::string& text, int64_t start, int64_t end, int speaker, double conf, const std::string& kind, bool publish, bool cloud) {
@@ -679,9 +722,13 @@ void Engine::seedLiteral(const std::string& uid, const std::string& text) {
   }
 }
 
-void Engine::requestSpanStt(const SpanState& sp, const std::string& target, int64_t deadline) {
+void Engine::requestSpanStt(const SpanState& sp, const std::string& target, int64_t deadline, const SpanState* next) {
   int64_t from = sp.pcmStart - (target == "stt-review" ? 1400 : 200);
   int64_t to = sp.pcmEnd + (target == "stt-review" ? 1400 : 300);
+  if (target == "stt-review" && sp.groupReview) {
+    from = sp.pcmStart;
+    to = next ? next->pcmEnd : sp.pcmEnd;
+  }
   if (to - from > 5000) from = to - 5000;
   std::vector<int16_t> pcm;
   int rate = 16000;
@@ -694,13 +741,43 @@ void Engine::requestSpanStt(const SpanState& sp, const std::string& target, int6
   int64_t timeout = deadline - now_ms();
   if (timeout <= 0) { remove_file(path); return; }
   std::string uid = sp.uid, stage = target == "stt-review" ? "review" : "draft";
-  gw_.request({{"target", target}, {"file", path}, {"ms", ms}, {"timeoutMs", timeout}},
-              [this, uid, path, stage, deadline](int st, const std::string& body) {
+  std::string nextUid = next ? next->uid : "";
+  int64_t nextDeadline = next ? next->pcmStart + 8000 : deadline;
+  auto error = gw_.request({{"target", target}, {"file", path}, {"ms", ms}, {"timeoutMs", timeout}},
+              [this, uid, nextUid, path, stage, deadline, nextDeadline](int st, const std::string& body) {
                 remove_file(path);
                 json r = json::parse(body, nullptr, false);
                 std::string text = (st >= 200 && st < 300 && r.contains("text") && r["text"].is_string()) ? r["text"].get<std::string>() : "";
-                if (!text.empty()) applySpanText(uid, text, stage, deadline);
+                if (text.empty()) return;
+                if (nextUid.empty()) { applySpanText(uid, text, stage, deadline); return; }
+                std::lock_guard<std::recursive_mutex> g(mu_);
+                auto first = std::find_if(spans_.begin(), spans_.end(), [&](const SpanState& s) { return s.uid == uid; });
+                if (first == spans_.end() || first + 1 == spans_.end() || (first + 1)->uid != nextUid || now_ms() >= deadline) return;
+                auto [left, right] = splitReviewText(first->draftText, (first + 1)->draftText, text);
+                if (left.empty() || right.empty()) return;
+                applySpanText(uid, left, stage, deadline);
+                applySpanText(nextUid, right, stage, nextDeadline);
               });
+  if (!error.empty()) remove_file(path);
+}
+
+void Engine::requestGroupedReviews(int64_t now) {
+  auto pending = [&](const SpanState& s) {
+    return s.groupReview && !s.reviewSent && s.stage == "draft" && s.enc == enc_["id"] && now < s.pcmStart + 8000;
+  };
+  size_t from = spans_.size();
+  while (from > 0 && spans_[from - 1].pcmStart + 8000 > now) --from;
+  for (size_t i = from; i < spans_.size(); ++i) {
+    auto& span = spans_[i];
+    if (!pending(span)) continue;
+    SpanState* next = i + 1 < spans_.size() && pending(spans_[i + 1]) ? &spans_[i + 1] : nullptr;
+    if (next && (next->pcmStart < span.pcmEnd - 250 || next->pcmStart > span.pcmEnd + 350 ||
+                 next->pcmEnd - span.pcmStart > 4800)) next = nullptr;
+    if (!next && recording_ && i + 1 == spans_.size() && now < span.pcmStart + 4850) continue;
+    span.reviewSent = true;
+    if (next) next->reviewSent = true;
+    requestSpanStt(span, "stt-review", span.pcmStart + 8000, next);
+  }
 }
 
 void Engine::applySpanText(const std::string& uid, const std::string& text, const std::string& stage, int64_t deadline) {
@@ -718,6 +795,7 @@ void Engine::applySpanText(const std::string& uid, const std::string& text, cons
   enc_["cloudText"][uid] = text;
   sp->version += 1;
   sp->stage = stage;
+  if (stage == "draft") { sp->draftText = text; sp->externalDraft = true; }
   if (!enc_.contains("spans") || !enc_["spans"].is_object()) enc_["spans"] = json::object();
   enc_["spans"][uid] = {{"stage", sp->stage}, {"version", sp->version}, {"pcmStart", sp->pcmStart}, {"pcmEnd", sp->pcmEnd}};
   bool tell = false;
@@ -1146,6 +1224,16 @@ void Engine::startAgent(Deferred& later) {
 
 // ---------------------------------------------------------------- 对外入口
 json Engine::call(const std::string& method, const json& params) {
+  // Restore persisted AI mode after the platform has installed its host callbacks.
+  Deferred restore;
+  {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    if (method != "mode.setAi" && cb_.http && settings_.value("aiEnabled", false) && !gw_.open()) {
+      gw_.setOpen(true);
+      startAgent(restore);
+    }
+  }
+  for (auto& f : restore) f();
   Deferred later;
   json r;
   auto t0 = std::chrono::steady_clock::now();
@@ -1344,6 +1432,11 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
                          : (enc_.contains("cloudText") && enc_["cloudText"].contains(id)) ? enc_["cloudText"][id].get<std::string>() : u.value("text", "");
       std::string stage = enc_.contains("spans") && enc_["spans"].contains(id) ? enc_["spans"][id].value("stage", "") : "";
       lines.push_back({{"id", id}, {"text", text}, {"stage", stage}});
+      auto span = std::find_if(spans_.begin(), spans_.end(), [&](const SpanState& s) { return s.uid == id && s.groupReview; });
+      if (span != spans_.end()) {
+        lines.back()["draftText"] = span->draftText;
+        lines.back()["draftSource"] = span->externalDraft ? "stt" : "local";
+      }
     }
     json bubbles = json::array();
     for (auto& b : enc_["bubbles"])
@@ -1574,13 +1667,15 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
     bool isCmd = !text.empty() && text[0] == '/';
     std::string body = isCmd ? text.substr(1) : text;
     if (body.empty()) return {{"ok", false}, {"error", "空内容"}};
-    enc_["instructionLog"].push_back({{"text", text}, {"at", now_ms()}, {"status", "pending"}});
+    json event = beginWriting("instruction");
+    enc_["instructionLog"].push_back({{"text", text}, {"at", now_ms()}, {"status", "pending"}, {"writeId", event["writeId"]}});
     persist();
-    toAgent({{"type", "instruction"},
+    event.update(json{{"type", "instruction"},
              {"text", body},
              {"forced", isCmd},
              {"singleWord", isSingleWord(body)},
              {"focusSection", focus}});
+    toAgent(event);
     return {{"ok", true}, {"as", "pending"}, {"singleWord", isSingleWord(body)}};
   }
 
@@ -1627,7 +1722,11 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
 
   // ---- 病历工作台
   if (m == "emr.open") {
-    if (aiActive()) toAgent({{"type", "emr"}});  // EM-26：切换即触发撰写
+    if (aiActive()) {
+      json event = beginWriting("emr");
+      event["type"] = "emr";
+      toAgent(event);
+    }
     return {{"ok", true}};
   }
   if (m == "emr.setSection") {
@@ -1816,7 +1915,9 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
     persist();
     json extra = json::object();
     if (kind == "shift") extra = store_.listEncounters("archived", 40);
-    toAgent({{"type", "document"}, {"kind", kind}, {"encounters", extra}});
+    json event = beginWriting("doc:" + kind);
+    event.update(json{{"type", "document"}, {"kind", kind}, {"encounters", extra}});
+    toAgent(event);
     return {{"ok", true}};
   }
 
@@ -2017,7 +2118,9 @@ json Engine::agentCall(const std::string& m, const json& p) {
     json res = p.value("result", json::object());
     if (!res.is_object()) return {{"ok", false}, {"error", "结构不对"}};
     try {
-      if (m == "propose.analyze") {
+      if (m == "propose.writingStart") {
+        r = {{"ok", updateWriting(p.value("writeId", ""), res.value("text", ""), "started")}};
+      } else if (m == "propose.analyze") {
         r = applyAnalyze(res);
       } else if (m == "propose.suspects") {
         std::string trig = p.value("triggerBubbleId", "");
@@ -2069,9 +2172,16 @@ json Engine::agentCall(const std::string& m, const json& p) {
         r = {{"ok", true}};
       } else if (m == "propose.instruction") {
         std::string type = res.value("type", "instruction");
+        std::string writeId = p.value("writeId", "");
+        auto edits = res.value("emrEdits", json::object());
+        std::string first = res.value("reply", "");
+        if (first.empty()) for (auto& [k, v] : edits.items()) if (kSections.count(k) && v.is_string()) { first = v.get<std::string>(); break; }
+        std::string writingState = type == "keyword" ? "keyword" : first.empty() ? "failed" : "done";
+        if (!updateWriting(writeId, first, writingState)) return {{"ok", false}, {"error", "writing deadline"}};
         json& log = enc_["instructionLog"];
         json* entry = nullptr;
-        for (auto it = log.rbegin(); it != log.rend(); ++it) if ((*it).value("status", "") == "pending") { entry = &*it; break; }
+        for (auto it = log.rbegin(); it != log.rend(); ++it)
+          if ((*it).value("status", "") == "pending" && (writeId.empty() || it->value("writeId", "") == writeId)) { entry = &*it; break; }
         if (type == "keyword") {
           std::string t = res.value("text", p.value("text", ""));
           std::string sec = res.value("section", "presentIllness");
@@ -2082,7 +2192,6 @@ json Engine::agentCall(const std::string& m, const json& p) {
           acceptBubble(b["id"], nullptr);  // 手动关键词直接算已接受（OQ-27）
           if (entry) { (*entry)["status"] = "keyword"; (*entry)["reply"] = "已作为关键词加入病历"; }
         } else {
-          json edits = res.value("emrEdits", json::object());
           for (auto& [k, v] : edits.items())
             if (kSections.count(k) && v.is_string() && !v.get<std::string>().empty()) emr::proposeAi(enc_["emr"], k, v);
           // AG-50：工具算出的结果作为 AI 建议补进辅助检查
@@ -2098,6 +2207,9 @@ json Engine::agentCall(const std::string& m, const json& p) {
         r = {{"ok", true}};
       } else if (m == "propose.emr") {
         json secs = res.value("sections", json::object());
+        std::string first;
+        for (auto& [k, v] : secs.items()) if (kSections.count(k) && v.is_string() && !v.get<std::string>().empty()) { first = v.get<std::string>(); break; }
+        if (!updateWriting(p.value("writeId", ""), first, first.empty() ? "failed" : "done")) return {{"ok", false}, {"error", "writing deadline"}};
         for (auto& [k, v] : secs.items())
           if (kSections.count(k) && v.is_string() && !v.get<std::string>().empty()) emr::proposeAi(enc_["emr"], k, v);
         emr::snapshotVersion(enc_["emr"], "ai");
@@ -2124,7 +2236,8 @@ json Engine::agentCall(const std::string& m, const json& p) {
           std::string uid = rt.value("id", ""), tagged = rt.value("tagged", "");
           for (auto& u : utts_) {
             // DA-32（调整）：医生手动 > 声纹 > 内容。声纹判过的句子不按内容改，只补声纹没覆盖到的句子
-            if (u["id"] != uid || u.value("speakerLocked", false) || u.contains("voice")) continue;
+            if (u["id"] != uid || u.value("speakerLocked", false) || u.contains("voice") ||
+                (enc_.contains("voiceAssignments") && enc_["voiceAssignments"].contains(uid))) continue;
             std::string text = u.contains("revised") ? u["revised"].get<std::string>() : u.value("text", "");
             std::vector<int> spk = tpst(text, tagged);
             if (spk.empty()) { rejected++; break; }
@@ -2213,14 +2326,17 @@ json Engine::agentCall(const std::string& m, const json& p) {
         r = {{"ok", true}, {"blocked", blocked}};
       } else if (m == "propose.document") {
         std::string kind = p.value("kind", "summary");
+        if (!updateWriting(p.value("writeId", ""), res.value("text", ""), res.value("text", "").empty() ? "failed" : "done")) return {{"ok", false}, {"error", "writing deadline"}};
         enc_["documents"][kind] = {{"title", res.value("title", "")}, {"text", res.value("text", "")}, {"source", "ai"}, {"at", now_ms()}};
         r = {{"ok", true}};
       } else if (m == "propose.failed") {
         // 子 agent 失败：界面保留上一次结果（AG-11）
         std::string kind = p.value("kind", "");
+        std::string writeId = p.value("writeId", "");
+        if (!updateWriting(writeId, "", "failed")) return {{"ok", false}, {"error", "writing deadline"}};
         if (kind == "vision") for (auto& im : enc_["images"]) if (im["id"] == p.value("imageId", "")) im["aiStatus"] = "failed";
         if (kind == "instruction")
-          for (auto& i : enc_["instructionLog"]) if (i.value("status", "") == "pending") { i["status"] = "failed"; i["reply"] = p.value("error", ""); }
+          for (auto& i : enc_["instructionLog"]) if (i.value("status", "") == "pending" && (writeId.empty() || i.value("writeId", "") == writeId)) { i["status"] = "failed"; i["reply"] = p.value("error", ""); }
         if (kind == "document") enc_["documents"].erase(p.value("docKind", ""));
         r = {{"ok", true}};
       } else {
@@ -2247,7 +2363,18 @@ void Engine::watchdog() {
       std::string id = pending_.front().id;
       commitSpan(id, json::object());
     }
+    requestGroupedReviews(now);
     markSpanTimeouts(now);
+    bool writingTimedOut = false;
+    for (auto& job : writing_) {
+      if (job["encounter"] != enc_["id"] || job["state"] != "pending" || now - job["startedAt"].get<int64_t>() < 6000) continue;
+      job["state"] = "timeout";
+      store_.audit("writing.timeout", {{"kind", job["kind"]}});
+      for (auto& i : enc_["instructionLog"]) if (i.value("status", "") == "pending" && i.value("writeId", "") == job["id"])
+        i["status"] = "timeout";
+      writingTimedOut = true;
+    }
+    if (writingTimedOut) { persist(); emitSnapshot(); }
     if (!recording_ || lastAudioWall_ == 0) continue;
     if (stalled_ && !alarmed_ && now - lastAudioWall_ > 3000) {  // 进程重启后仍没有音频
       alarmed_ = true;
@@ -2473,18 +2600,18 @@ json Engine::runDiarization(bool force) {
   int rate = 16000;
   std::vector<DiarSeg> segs;
   int64_t t0 = now_ms();
-  if (ev_.clip(from, to, pcm, rate)) {
+  if (ev_.clip(from, to, pcm, rate, true)) {
     prepareAsrAudio(pcm, rate);  // 声纹也走识别路径，不改存证（DA-35）
     segs = diar_.run(pcm, from);  // 在锁外跑，不卡界面
   }
   int64_t ms = now_ms() - t0;
   {
     std::lock_guard<std::recursive_mutex> g(mu_);
-    lastDiarRun_ = now_ms();
-    lastDiarCount_ = count;
     lastDiarMs_ = ms;
     diarRuns_++;
     if (enc_["id"] == encId) {
+      lastDiarRun_ = now_ms();
+      lastDiarCount_ = count;
       if (!segs.empty()) applyDiar(segs, from, to);
       else {
         int released = 0;
@@ -2533,13 +2660,15 @@ void Engine::applyDiar(const std::vector<DiarSeg>& segs, int64_t from, int64_t t
   (void)from;
   (void)to;
   if (!enc_.contains("parts")) enc_["parts"] = json::object();
-  // DA-39：声纹只留下时间线。不把句子归人，也不按重叠把一句拆开。
+  // DA-39：保留声纹时间线，存在明确主导者时标记整窗，不改写或拆开文字。
   json tl = json::array();
+  std::vector<DiarSeg> stable;
   for (auto& sg : segs) {
     if (sg.endMs - sg.startMs < 200) continue;
     int g = map.count(sg.speaker) ? map[sg.speaker] : 0;
     if (g <= 0) continue;
     tl.push_back({{"start", sg.startMs}, {"end", sg.endMs}, {"speaker", g}});
+    stable.push_back({sg.startMs, sg.endMs, g});
   }
   enc_["voiceTimeline"] = tl;
   if (enc_.contains("parts")) {
@@ -2551,14 +2680,30 @@ void Engine::applyDiar(const std::vector<DiarSeg>& segs, int64_t from, int64_t t
     }
     for (auto& id : drop) enc_["parts"].erase(id);
   }
+  int assigned = 0;
+  for (auto& u : utts_) {
+    if (u.value("kind", "speech") != "speech" || u.value("speaker", 0) != 0 || u.value("speakerLocked", false)) continue;
+    std::string uid = u["id"];
+    if (enc_["parts"].contains(uid)) continue;
+    int64_t start = u.value("start", (int64_t)0), end = u.value("end", (int64_t)0);
+    if (end <= from || start >= to) continue;
+    int speaker = dominantSpeaker(stable, start, end);
+    if (!speaker) continue;
+    u["speaker"] = speaker;
+    enc_["voiceAssignments"][uid] = speaker;
+    store_.setUtteranceSpeaker(uid, speaker);
+    roleLabel(u);
+    ++assigned;
+  }
+  if (assigned > 0) toAgent({{"type", "diarized"}, {"assigned", assigned}});
   int released = 0;
   for (auto& p : pending_) if (p.needDiar) { p.needDiar = false; released++; }
   std::vector<std::string> ids;
   for (auto& p : pending_) ids.push_back(p.id);
   for (auto& id : ids) trySendSegment(id);
   // #region agent log
-  debug_log("engine.cpp:applyDiar", "voice timeline only",
-            json{{"segs", (int)segs.size()}, {"timeline", (int)tl.size()}, {"assignedSpeakers", 0}, {"pendingReleased", released}}, "H4");
+  debug_log("engine.cpp:applyDiar", "voice timeline applied",
+            json{{"segs", (int)segs.size()}, {"timeline", (int)tl.size()}, {"assignedSpeakers", assigned}, {"pendingReleased", released}}, "H4");
   // #endregion
 }
 

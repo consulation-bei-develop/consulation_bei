@@ -153,6 +153,38 @@ bool asrWindowShouldClose(int lengthMs, float recentRms, float peakRms) {
   return lengthMs >= 2250 - 224 && peakRms > 0.02f && recentRms < peakRms * 0.35f && recentRms < 0.03f;
 }
 
+std::pair<std::string, std::string> splitReviewText(const std::string& first, const std::string& second, const std::string& review) {
+  auto left = utf8_to_u32(first), right = utf8_to_u32(second), text = utf8_to_u32(review);
+  if (left.empty() || right.empty() || text.size() < 2 || text.size() > 256 || left.size() + right.size() > 256) return {};
+  auto lower = [](char32_t c) { return c >= U'A' && c <= U'Z' ? c + (U'a' - U'A') : c; };
+  auto word = [&](char32_t c) { c = lower(c); return (c >= U'a' && c <= U'z') || (c >= U'0' && c <= U'9'); };
+  auto prefixEdits = [&](const std::u32string& draft, const std::u32string& target) {
+    std::vector<int> cost(target.size() + 1);
+    for (size_t i = 0; i < cost.size(); ++i) cost[i] = (int)i;
+    for (char32_t c : draft) {
+      int diagonal = cost[0]++;
+      for (size_t i = 1; i < cost.size(); ++i) {
+        int above = cost[i];
+        cost[i] = std::min({above + 1, cost[i - 1] + 1, diagonal + (lower(c) != lower(target[i - 1]))});
+        diagonal = above;
+      }
+    }
+    return cost;
+  };
+  auto front = prefixEdits(left, text);
+  auto back = prefixEdits({right.rbegin(), right.rend()}, {text.rbegin(), text.rend()});
+  int expected = (int)(text.size() * left.size() / (left.size() + right.size()));
+  std::pair<int, int> best = {1000, 1000};
+  size_t cut = 0;
+  for (size_t i = 1; i < text.size(); ++i) {
+    if (word(text[i - 1]) && word(text[i])) continue;
+    std::pair<int, int> score = {front[i] + back[text.size() - i], std::abs((int)i - expected)};
+    if (score < best) { best = score; cut = i; }
+  }
+  if (!cut || best.first * 4 > (int)std::max(left.size() + right.size(), text.size()) * 3) return {};
+  return {u32_to_utf8(text.substr(0, cut)), u32_to_utf8(text.substr(cut))};
+}
+
 std::vector<std::string> literalKeywords(const std::string& text) {
   std::vector<std::string> out;
   if (text.find("听不清") != std::string::npos || text.find("？") != std::string::npos || text.find('?') != std::string::npos) return out;

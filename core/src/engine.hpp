@@ -65,17 +65,25 @@ class Engine {
   void emitSnapshot();
   void toast(const std::string& text, const json& action = nullptr);
   void toAgent(const json& ev);
+  json beginWriting(const std::string& kind);
+  bool updateWriting(const std::string& id, const std::string& text, const std::string& state);
+  json writing_ = json::array();
   void onFinal(const std::string& text, int64_t start, int64_t end, int speaker, double conf);
   std::string addUtterance(const std::string& text, int64_t start, int64_t end, int speaker, double conf, const std::string& kind, bool publish = true, bool cloud = true);
   struct SpanState {
     std::string uid, enc, stage;
+    std::string draftText;
     int64_t pcmStart = 0, pcmEnd = 0;
     int version = 1;
     bool reviewArmed = false;
+    bool groupReview = false;
+    bool reviewSent = false;
+    bool externalDraft = false;
     bool told = false;
   };
   void seedLiteral(const std::string& uid, const std::string& text);
-  void requestSpanStt(const SpanState& sp, const std::string& target, int64_t deadline);
+  void requestSpanStt(const SpanState& sp, const std::string& target, int64_t deadline, const SpanState* next = nullptr);
+  void requestGroupedReviews(int64_t now);
   void applySpanText(const std::string& uid, const std::string& text, const std::string& stage, int64_t deadline);
   void markSpanTimeouts(int64_t now);
   struct PendingSpan {

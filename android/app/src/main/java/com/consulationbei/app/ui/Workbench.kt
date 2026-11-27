@@ -411,7 +411,10 @@ private fun InputBar(s: Snap, focusSection: String) {
             }
         }
         val last = s.instructions.lastOrNull()
-        if (last != null && last.status != "keyword" && last.reply.isNotEmpty() || last?.status == "pending")
+        val writing = s.writing["instruction"]
+        if (writing?.state == "started" || writing?.state == "timeout" || (writing?.state == "failed" && last?.reply.isNullOrEmpty())) {
+            WritingOpening(writing, Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+        } else if (last != null && last.status != "keyword" && last.reply.isNotEmpty() || last?.status == "pending")
             Txt(if (last.status == "pending") "AI 判断中：${last.text}" else "AI：${last.reply}", size = 13,
                 color = Tokens.secondaryLabel, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp), maxLines = 3)
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {

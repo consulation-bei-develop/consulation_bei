@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 
 #include "sherpa-onnx/c-api/c-api.h"
 
@@ -12,6 +13,26 @@
 #endif
 
 namespace bei {
+
+int dominantSpeaker(const std::vector<DiarSeg>& segments, int64_t startMs, int64_t endMs) {
+  std::map<int, int64_t> coverage;
+  for (const auto& segment : segments) {
+    int64_t overlap = std::min(endMs, segment.endMs) - std::max(startMs, segment.startMs);
+    if (segment.speaker > 0 && overlap > 0) coverage[segment.speaker] += overlap;
+  }
+  int speaker = 0;
+  int64_t best = 0, runnerUp = 0;
+  for (const auto& [id, duration] : coverage) {
+    if (duration > best) {
+      runnerUp = best;
+      best = duration;
+      speaker = id;
+    } else {
+      runnerUp = std::max(runnerUp, duration);
+    }
+  }
+  return best >= 200 && best * 5 >= (endMs - startMs) * 3 && best > runnerUp * 2 ? speaker : 0;
+}
 
 struct DiarApi {
   void* lib = nullptr;

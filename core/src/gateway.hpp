@@ -32,6 +32,7 @@ class Gateway {
   json visionRoutes() const;         // AG-46：识图通道列表（不含密钥）
   bool sttReady() const;             // DA-34：首遍语音转文字已配置
   bool sttReviewReady() const;       // DA-42：二遍复核已配置
+  bool sttReviewGroupsWindows() const;
   json stats() const;
 
  private:

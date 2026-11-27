@@ -242,6 +242,7 @@ private fun DocTool(kind: String, s: Snap, onClose: () -> Unit) {
         SmallButton("插入病历") { insertInto(s, "", if (kind == "notice") "communication" else "plan", text); onClose() }
     }) {
         if (doc?.source == "ai") Tag("AI 起草，请审核", Tokens.accentAi)
+        WritingOpening(s.writing["doc:$kind"])
         Field(text, { text = it }, singleLine = false, minLines = 6)
     }
 }

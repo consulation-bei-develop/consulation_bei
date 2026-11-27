@@ -305,7 +305,7 @@ function apply(ctx) {
   });
   ctx.provide('model', {
     caps,
-    async chat({ skill, system, user, tier = 'main', images = [], target = 'llm', timeoutMs }) {
+    async chat({ skill, system, user, tier = 'main', images = [], target = 'llm', timeoutMs, maxTokens }) {
       const content = images.length
         ? [{ type: 'text', text: user }].concat(images.map((url) => ({ type: 'image_url', image_url: { url } })))
         : user;
@@ -317,6 +317,7 @@ function apply(ctx) {
         temperature: 0.2,
         response_format: { type: 'json_object' },
       };
+      if (maxTokens) body.max_tokens = maxTokens;
       const r = await host.request({ target, tier, skill, body, timeoutMs });
       if (r.status < 200 || r.status >= 300) throw new Error(`HTTP ${r.status}`);
       const j = JSON.parse(r.body);
@@ -342,6 +343,7 @@ const KEEP_RECENT = 30;
 function apply(ctx) {
   const host = ctx.get('host');
   const skills = ctx.get('skills');
+  const model = ctx.get('model');
 
   const st = {
     encounterId: '',
@@ -514,6 +516,28 @@ function apply(ctx) {
     }
   }
 
+  function openWriting(ev, c, kind) {
+    const left = ev.deadline - host.now();
+    if (!ev.writeId || left <= 0) return;
+    const recent = (c.lines || []).slice(-8).map((line) => String(line.text || '').slice(0, 150));
+    const confirmed = Object.entries(c.emr || {}).filter(([, value]) => value.confirmed || value.source === 'doctor')
+      .slice(0, 6).map(([key, value]) => [key, String(value.text || '').slice(0, 180)]);
+    model.chat({
+      skill: 'writing-opening', tier: 'fast', timeoutMs: left, maxTokens: 120,
+      system: '根据医生指令和可见证据，立即写一条可读、可独立审核的正文。保留否定、时间、数字与英文术语。只引用已有事实，不能把问句当事实。不要输出进度、标题、解释或复述指令。证据不足时返回空字符串。只返回 JSON 对象 {"text":"正文"}。',
+      user: JSON.stringify({ kind, instruction: ev.text || '', confirmed, recent,
+        accepted: keyBubbles(c).filter((b) => b.status === 'accepted').slice(-8).map((b) => b.text) }),
+    }).then((result) => {
+      if (typeof result.text === 'string' && result.text.trim())
+        host.call('propose.writingStart', { encounterId: c.encounterId, writeId: ev.writeId, result: { text: result.text.trim() } });
+    }).catch(() => {}); // 正式结果和主干的首字时限不依赖快速请求返回。
+  }
+
+  function writingFailed(ev, kind, error) {
+    host.call('propose.failed', { encounterId: ev.encounterId, writeId: ev.writeId, kind, docKind: ev.kind,
+      error: `AI 暂不可用：${error.message}` });
+  }
+
   ctx.on('utterance', (ev) => {
     if (ev && ev.id) st.unseen.push(ev.id);
     scheduleAnalyze(600);
@@ -528,6 +552,7 @@ function apply(ctx) {
     scheduleAnalyze(200);
   });
   ctx.on('bubble', () => scheduleAnalyze(150)); // CG-35：点选/拒绝/已问即刷新
+  ctx.on('diarized', () => identity());
   ctx.on('regrade', () => {
     scheduleAnalyze(100);
     identity(); // 切回 AI 赋能模式或换病患后先判断一次身份
@@ -648,6 +673,7 @@ function apply(ctx) {
           if (!t || [...t].length > 6) return false;
           return !/[\s\d，。！？、；：,.!?;:/]/.test(t);
         };
+        if (ev.forced || !(typeof ev.singleWord === 'boolean' ? ev.singleWord : oneWord(ev.text))) openWriting(ev, c, 'instruction');
         const result = await skills.run('instruction', {
           text: ev.text,
           forcedInstruction: !!ev.forced,
@@ -661,16 +687,17 @@ function apply(ctx) {
         });
         if (ev.forced && result.type === 'keyword') result.type = 'instruction';
         runTools(result);
-        host.call('propose.instruction', { encounterId: c.encounterId, text: ev.text, result });
+        host.call('propose.instruction', { encounterId: c.encounterId, writeId: ev.writeId, text: ev.text, result });
       },
-      (e) => host.call('propose.failed', { encounterId: st.encounterId, kind: 'instruction', error: `AI 暂不可用：${e.message}` })
+      (e) => writingFailed(ev, 'instruction', e)
     )
   );
 
   // EM-26：切到病历工作台即撰写；权重由输入的组织方式体现
-  ctx.on('emr', () =>
+  ctx.on('emr', (ev) =>
     task('emr', async () => {
       const c = context();
+      openWriting(ev, c, 'emr');
       const emr = c.emr || {};
       const doctorWritten = {};
       for (const k of Object.keys(emr)) if (['doctor', 'mixed', 'bubble', 'manual'].includes(emr[k].source) && emr[k].text) doctorWritten[k] = emr[k].text;
@@ -687,8 +714,8 @@ function apply(ctx) {
         linked: c.linked,
         memory: c.memory,
       });
-      if (c.encounterId === st.encounterId) host.call('propose.emr', { encounterId: c.encounterId, result });
-    })
+      if (c.encounterId === st.encounterId) host.call('propose.emr', { encounterId: c.encounterId, writeId: ev.writeId, result });
+    }, (e) => writingFailed(ev, 'emr', e))
   );
 
   ctx.on('vision', (ev) =>
@@ -721,6 +748,7 @@ function apply(ctx) {
       'document',
       async () => {
         const c = context();
+        openWriting(ev, c, ev.kind);
         const result = await skills.run('document', {
           kind: ev.kind,
           lines: linesFor(c),
@@ -728,9 +756,9 @@ function apply(ctx) {
           bubbles: keyBubbles(c),
           encounters: ev.encounters,
         });
-        host.call('propose.document', { encounterId: c.encounterId, kind: ev.kind, result });
+        host.call('propose.document', { encounterId: c.encounterId, writeId: ev.writeId, kind: ev.kind, result });
       },
-      () => host.call('propose.failed', { encounterId: st.encounterId, kind: 'document', docKind: ev.kind })
+      (e) => writingFailed(ev, 'document', e)
     )
   );
 
@@ -747,7 +775,7 @@ function apply(ctx) {
   );
 }
 
-module.exports = { name: 'orchestrator', inject: ['host', 'skills'], apply };
+module.exports = { name: 'orchestrator', inject: ['host', 'skills', 'model'], apply };
 
 };
 __defs["./plugins/skills"] = function (module, exports, require) {

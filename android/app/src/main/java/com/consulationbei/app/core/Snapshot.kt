@@ -37,6 +37,7 @@ data class Image(val id: String, val path: String, val ocr: String, val ocrStatu
 data class LinkRef(val id: String, val seq: Int, val startedAt: Long, val chief: String, val dx: String)
 data class Doc(val kind: String, val title: String, val text: String, val source: String)
 data class Instruction(val text: String, val status: String, val reply: String)
+data class WritingStatus(val state: String, val text: String)
 
 data class Snap(
     val modeState: String, val aiEnabled: Boolean, val aiActive: Boolean, val agentRunning: Boolean, val apiConfigured: Boolean,
@@ -50,7 +51,7 @@ data class Snap(
     val images: List<Image>, val sections: List<Section>, val templateName: String,
     val splitSuggestion: JSONObject?, val lastSplit: JSONObject?, val busy: Set<String>,
     val visionWarned: Boolean, val devTools: Boolean, val autoSplit: Boolean, val documents: List<Doc>,
-    val instructions: List<Instruction>,
+    val instructions: List<Instruction>, val writing: Map<String, WritingStatus>,
     val apiHasKey: Boolean, val denoise: String, val voiceEnhance: Boolean, val systemNs: Boolean, val systemAgc: Boolean,
 ) {
     fun bubble(id: String) = bubbles.firstOrNull { it.id == id }
@@ -167,6 +168,9 @@ data class Snap(
                 instructions = o.optJSONArray("instructionLog").objs().map {
                     Instruction(it.optString("text"), it.optString("status"), it.optString("reply"))
                 },
+                writing = o.optJSONObject("writing")?.let { jobs ->
+                    jobs.keys().asSequence().associateWith { key -> jobs.getJSONObject(key).let { WritingStatus(it.optString("state"), it.optString("text")) } }
+                }.orEmpty(),
                 apiHasKey = mode.optBoolean("hasKey"),
                 denoise = settings.optString("denoise", "weak"),
                 voiceEnhance = settings.optBoolean("voiceEnhance", true),

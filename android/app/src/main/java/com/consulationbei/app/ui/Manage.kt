@@ -89,6 +89,7 @@ private fun RecordsPage(onClose: () -> Unit) {
     Panel("病患记录", onClose, buttons = { SmallButton("交班汇总") { Core.send("doc.draft", "kind" to "shift") } }) {
         Field(q, { q = it }, hint = "按主诉、诊断筛选")
         val snap by Core.snapshot.collectAsState()
+        WritingOpening(snap?.writing?.get("doc:shift"))
         snap?.documents?.firstOrNull { it.kind == "shift" }?.let { d -> Card(color = Tokens.background) { Txt(d.title, bold = true); Txt(d.text, size = 14) } }
         for (i in 0 until items.length()) {
             val e = items.getJSONObject(i)

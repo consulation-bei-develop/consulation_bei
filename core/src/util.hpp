@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
 
@@ -36,6 +37,7 @@ size_t utf8_length(const std::string& s);
 bool is_cjk(char32_t c);
 // DA-42：识别窗。2250 ms 必须收口；最后 224 ms 里出现能量谷可以提前收口
 bool asrWindowShouldClose(int lengthMs, float recentRms, float peakRms);
+std::pair<std::string, std::string> splitReviewText(const std::string& first, const std::string& second, const std::string& review);
 // DA-43：从一句转写里按字面抽出可点选的临床候选。问句和听不清返回空
 std::vector<std::string> literalKeywords(const std::string& text);
 // 调试会话日志（只记数量，不记转录原文）

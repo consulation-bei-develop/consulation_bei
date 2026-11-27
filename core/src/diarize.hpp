@@ -13,6 +13,9 @@ struct DiarSeg {
   int speaker;
 };
 
+// Returns the stable speaker ID only when the voice covers most of the utterance.
+int dominantSpeaker(const std::vector<DiarSeg>& segments, int64_t startMs, int64_t endMs);
+
 struct DiarApi;
 
 class Diarizer {

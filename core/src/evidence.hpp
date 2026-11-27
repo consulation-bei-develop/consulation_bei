@@ -22,7 +22,8 @@ class Evidence {
   int64_t clockMs() const;  // 当前录音时钟（最后一个样本对应的时间）
   json verify();            // RE-4、RE-10：重算整条哈希链
   json manifest(const json& ranges);  // RE-18：按区间列出分段与哈希
-  bool clip(int64_t fromMs, int64_t toMs, std::vector<int16_t>& out, int& rate);
+  // preserveTimeline keeps the requested interval's clock, including silence where samples are missing.
+  bool clip(int64_t fromMs, int64_t toMs, std::vector<int16_t>& out, int& rate, bool preserveTimeline = false);
   static std::string chainHash(const std::string& prev, int64_t seq, int64_t startMs, int rate, const int16_t* pcm, size_t n);
 
   static constexpr int kRate = 16000;

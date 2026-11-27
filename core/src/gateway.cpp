@@ -60,6 +60,11 @@ bool Gateway::sttReviewReady() const {
   return open_ && sttConfigured(api_, "sttReview");
 }
 
+bool Gateway::sttReviewGroupsWindows() const {
+  std::lock_guard<std::mutex> g(mu_);
+  return open_ && sttConfigured(api_, "sttReview") && api_["sttReview"].value("groupAdjacent", false);
+}
+
 json Gateway::visionRoutes() const {
   std::lock_guard<std::mutex> g(mu_);
   json out = json::array();
@@ -103,7 +108,7 @@ std::string Gateway::request(const json& spec, Done done) {
     std::string base = st.value("baseUrl", ""), key = st.value("apiKey", "");
     if (base.empty() || key.empty() || st.value("model", "").empty()) return "未配置语音转文字";
     while (!base.empty() && base.back() == '/') base.pop_back();
-    json req = {{"url", base + st.value("path", "/audio/transcriptions")}, {"method", "POST"},
+    json req = {{"url", base + st.value("path", "/audio/transcriptions")}, {"method", "POST"}, {"lane", target},
                 {"headers", {{"Authorization", "Bearer " + key}}},
                 {"multipart", {{{"name", "model"}, {"value", st.value("model", "")}},
                                {{"name", "file"}, {"filePath", spec.value("file", "")}, {"filename", "audio.wav"}, {"contentType", "audio/wav"}}}},
@@ -113,7 +118,7 @@ std::string Gateway::request(const json& spec, Done done) {
     visionIds_.insert(id);  // 与识图通道一样，失败不计入主模型降级
     auto http = http_;
     lk.unlock();
-    store_.audit("ai.request", {{"target", "stt"}, {"ms", spec.value("ms", 0)}});
+    store_.audit("ai.request", {{"target", target}, {"ms", spec.value("ms", 0)}});
     if (http) http(id, req);
     else complete(id, 0, "no http host");
     return "";
@@ -156,9 +161,10 @@ std::string Gateway::request(const json& spec, Done done) {
   json req = {{"url", base + path}, {"method", "POST"},
               {"headers", {{"Content-Type", "application/json"}, {"Authorization", "Bearer " + key}}},
               {"body", dumps(body)}, {"timeoutMs", spec.value("timeoutMs", 60000)}};
+  if (spec.value("skill", "") == "writing-opening") req["lane"] = "writing-opening";
   int64_t id = nextId_++;
   pending_[id] = std::move(done);
-  if (target == "vision") visionIds_.insert(id);
+  if (target == "vision" || req.value("lane", "") == "writing-opening") visionIds_.insert(id);
   auto http = http_;
   lk.unlock();
   // 审计只记元数据（CP-16）

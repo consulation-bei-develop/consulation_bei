@@ -57,6 +57,7 @@ fun EmrWorkbench(s: Snap, onFocus: (String) -> Unit, focusSection: String) {
     val upperW by animateFloatAsState(when (focusHalf) { "upper" -> 1.4f; "lower" -> 0.7f; else -> 1f }, tween(Tokens.motionColorFadeMs), label = "upper")
     Box(Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
         Column(Modifier.fillMaxSize().padding(start = 37.dp)) {
+            WritingOpening(s.writing["emr"], Modifier.padding(horizontal = 10.dp))
             if (hasAiArea) {
                 Column(
                     Modifier.weight(upperW).fillMaxWidth().onTouch { focusHalf = "upper" }.background(Tokens.surface, RoundedCornerShape(Tokens.radiusCard.dp))

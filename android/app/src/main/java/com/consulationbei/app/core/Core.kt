@@ -3,6 +3,7 @@ package com.consulationbei.app.core
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import com.consulationbei.app.platform.Archive
@@ -40,6 +41,9 @@ object Core {
 
     private val cmd = Executors.newSingleThreadExecutor()
     private val io = Executors.newFixedThreadPool(4)
+    private val speechDraftIo = Executors.newSingleThreadExecutor()
+    private val speechReviewIo = Executors.newSingleThreadExecutor()
+    private val writingOpeningIo = Executors.newFixedThreadPool(2)
     private val main = Handler(Looper.getMainLooper())
 
     private val listener = object : NativeCore.Listener {
@@ -66,7 +70,19 @@ object Core {
         }
 
         override fun onHttp(id: Long, request: String) {
-            io.execute { http(id, request) }
+            val queuedAt = SystemClock.elapsedRealtime()
+            val parsed = runCatching { JSONObject(request) }.getOrNull()
+            if (parsed == null) {
+                NativeCore.httpDone(handle, id, 0, "invalid request")
+                return
+            }
+            val executor = when (parsed.optString("lane")) {
+                "stt" -> speechDraftIo
+                "stt-review" -> speechReviewIo
+                "writing-opening" -> writingOpeningIo
+                else -> io
+            }
+            executor.execute { http(id, parsed, queuedAt) }
         }
 
         override fun onOcr(id: Long, imagePath: String) {
@@ -136,14 +152,18 @@ object Core {
         if (handle != 0L) NativeCore.feedAudio(handle, pcm, n, 16000)
     }
 
-    private fun http(id: Long, request: String) {
+    private fun http(id: Long, r: JSONObject, queuedAt: Long) {
         var status = 0
         var body: String
         try {
-            val r = JSONObject(request)
+            val remaining = r.optInt("timeoutMs", 60000) - (SystemClock.elapsedRealtime() - queuedAt)
+            if (remaining <= 0) {
+                NativeCore.httpDone(handle, id, 0, "request expired in queue")
+                return
+            }
             val conn = URL(r.getString("url")).openConnection() as HttpURLConnection
             conn.requestMethod = r.optString("method", "POST")
-            val timeout = r.optInt("timeoutMs", 60000)
+            val timeout = remaining.toInt()
             conn.connectTimeout = minOf(timeout, 15000)
             conn.readTimeout = timeout
             r.optJSONObject("headers")?.let { h -> h.keys().forEach { k -> conn.setRequestProperty(k, h.getString(k)) } }

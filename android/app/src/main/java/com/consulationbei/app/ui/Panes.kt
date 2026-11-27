@@ -107,7 +107,9 @@ fun TranscriptPane(s: Snap, modifier: Modifier) {
     val partial by Core.partial.collectAsState()
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    var menuFor by remember { mutableStateOf<Utterance?>(null) }
+    val paragraphs = remember(s.utterances) { transcriptParagraphs(s.utterances) }
+    var menuFor by remember(s.encounterId) { mutableStateOf<Utterance?>(null) }
+    var paragraphForMenu by remember(s.encounterId) { mutableStateOf<List<Utterance>>(emptyList()) }
     var linkPicker by remember { mutableStateOf(false) }
     // UI-18：滑到底之后一直贴着底部。列表变长不算往上翻；只有医生把视口往上挪才暂停。
     var stick by remember { mutableStateOf(true) }
@@ -120,10 +122,9 @@ fun TranscriptPane(s: Snap, modifier: Modifier) {
                 prevFirst = first
             }
     }
-    LaunchedEffect(s.utterances.size, partial, stick) {
+    LaunchedEffect(s.utterances.size, paragraphs.size, partial, stick) {
         if (stick && !list.isScrollInProgress) {
-            val last = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-            list.scrollToItem(last)
+            list.scrollToItem(paragraphs.size + 1)
         }
     }
     Box(modifier.background(Tokens.surface, RoundedCornerShape(Tokens.radiusCard.dp))) {
@@ -138,10 +139,14 @@ fun TranscriptPane(s: Snap, modifier: Modifier) {
                     }
                 }
             }
-            items(s.utterances, key = { it.id }) { u -> UtteranceRow(s, u, onLong = { menuFor = u }) }
+            items(paragraphs, key = { it.first().id }) { paragraph ->
+                TranscriptRow(s, paragraph, onLong = {
+                    if (paragraph.size == 1) menuFor = paragraph.first() else paragraphForMenu = paragraph
+                })
+            }
             item { if (partial.isNotEmpty()) CupertinoText(partial, color = Tokens.greyed, fontSize = 15.sp, fontStyle = FontStyle.Italic) }
         }
-        if (!stick && s.utterances.size > 5) Box(Modifier.align(Alignment.BottomCenter).padding(8.dp)) {
+        if (!stick && paragraphs.size > 5) Box(Modifier.align(Alignment.BottomCenter).padding(8.dp)) {
             SmallButton("回到最新") {
                 stick = true
                 scope.launch { list.scrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) }
@@ -152,6 +157,16 @@ fun TranscriptPane(s: Snap, modifier: Modifier) {
             color = Tokens.secondaryLabel, modifier = Modifier.align(Alignment.Center),
         )
     }
+    if (paragraphForMenu.isNotEmpty()) {
+        Sheet("选择要操作的片段", { paragraphForMenu = emptyList() }) {
+            paragraphForMenu.forEach { u ->
+                Txt(u.text, modifier = Modifier.fillMaxWidth().clickable {
+                    paragraphForMenu = emptyList()
+                    menuFor = u
+                }.padding(8.dp))
+            }
+        }
+    }
     menuFor?.let { u -> UtteranceMenu(s, u) { menuFor = null } }
     if (linkPicker) LinkPicker(onClose = { linkPicker = false })
 }
@@ -159,8 +174,8 @@ fun TranscriptPane(s: Snap, modifier: Modifier) {
 private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.CHINA)
 
 @Composable
-private fun UtteranceRow(s: Snap, u: Utterance, onLong: () -> Unit) {
-    val ctx = LocalContext.current
+private fun TranscriptRow(s: Snap, paragraph: List<Utterance>, onLong: () -> Unit) {
+    val u = paragraph.first()
     var playing by remember { mutableStateOf(false) }
     when (u.kind) {
         "mark" -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -171,11 +186,10 @@ private fun UtteranceRow(s: Snap, u: Utterance, onLong: () -> Unit) {
             val bg by animateColorAsState(if (playing) Tokens.accent.copy(alpha = 0.10f) else Color.Transparent, label = "play")
             Row(
                 Modifier.fillMaxWidth().background(bg, RoundedCornerShape(8.dp)).combinedClickable(
-                    // UI-47：单击只播这一句的原声
+                    // 播放所见段落。原始识别片段仍可单独修订或重新归人。
                     onClick = {
-                        // 拆开的段只播这一段（DA-30）
-                        val p = org.json.JSONObject().put("utteranceId", u.uid)
-                        if (u.part) p.put("from", u.start).put("to", u.end)
+                        val p = JSONObject().put("utteranceId", u.uid)
+                        if (u.part || paragraph.size > 1) p.put("from", u.start).put("to", paragraph.last().end)
                         Core.send("audio.clip", p) { r ->
                             if (r.optBoolean("ok")) runCatching {
                                 playing = true
@@ -197,18 +211,22 @@ private fun UtteranceRow(s: Snap, u: Utterance, onLong: () -> Unit) {
                     Spacer(Modifier.width(6.dp))
                 }
                 val text = buildAnnotatedString {
-                    append(u.text)
-                    // UI-22：关键词高亮，颜色与气泡同步；灰显时用灰色（UI-74）
-                    for (h in u.highlights) {
-                        val i = u.text.indexOf(h.quote)
-                        if (i < 0 || h.quote.isEmpty()) continue
-                        val c = when {
-                            h.grey -> Tokens.greyed.copy(alpha = 0.3f)
-                            h.orange > 0 -> orangeColor(h.orange)
-                            h.green > 0 -> greenColor(h.green)
-                            else -> Tokens.accent.copy(alpha = 0.12f)
+                    paragraph.forEachIndexed { index, fragment ->
+                        if (index > 0) append(transcriptSeparator(paragraph[index - 1].text, fragment.text))
+                        val offset = length
+                        append(fragment.text)
+                        // UI-22：关键词高亮的位置保持在原识别片段内。
+                        for (h in fragment.highlights) {
+                            val i = fragment.text.indexOf(h.quote)
+                            if (i < 0 || h.quote.isEmpty()) continue
+                            val c = when {
+                                h.grey -> Tokens.greyed.copy(alpha = 0.3f)
+                                h.orange > 0 -> orangeColor(h.orange)
+                                h.green > 0 -> greenColor(h.green)
+                                else -> Tokens.accent.copy(alpha = 0.12f)
+                            }
+                            addStyle(SpanStyle(background = c), offset + i, offset + i + h.quote.length)
                         }
-                        addStyle(SpanStyle(background = c), i, i + h.quote.length)
                     }
                     if (u.revised) withStyle(SpanStyle(color = Tokens.secondaryLabel, fontSize = 11.sp)) { append("（已修改）") }
                 }

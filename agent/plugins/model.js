@@ -25,7 +25,7 @@ function apply(ctx) {
   });
   ctx.provide('model', {
     caps,
-    async chat({ skill, system, user, tier = 'main', images = [], target = 'llm', timeoutMs }) {
+    async chat({ skill, system, user, tier = 'main', images = [], target = 'llm', timeoutMs, maxTokens }) {
       const content = images.length
         ? [{ type: 'text', text: user }].concat(images.map((url) => ({ type: 'image_url', image_url: { url } })))
         : user;
@@ -37,6 +37,7 @@ function apply(ctx) {
         temperature: 0.2,
         response_format: { type: 'json_object' },
       };
+      if (maxTokens) body.max_tokens = maxTokens;
       const r = await host.request({ target, tier, skill, body, timeoutMs });
       if (r.status < 200 || r.status >= 300) throw new Error(`HTTP ${r.status}`);
       const j = JSON.parse(r.body);

@@ -183,6 +183,13 @@ int main(int argc, char** argv) {
   CHECK(bei::asrWindowShouldClose(2250, 0.2f, 0.2f));
   CHECK(bei::asrWindowShouldClose(2100, 0.01f, 0.2f));
   {
+    auto [first, second] = bei::splitReviewText("左手手指马", "右手没有麻 ECG", "左手手指麻右手没有麻 ECG");
+    CHECK(first == "左手手指麻" && second == "右手没有麻 ECG");
+    auto [english, next] = bei::splitReviewText("用了 aspi", "rin 以前没用过", "用了 aspirin 以前没用过");
+    CHECK((english.find("aspirin") != std::string::npos || next.find("aspirin") != std::string::npos) && english + next == "用了 aspirin 以前没用过");
+    CHECK(bei::splitReviewText("左手", "右手", "").first.empty());
+  }
+  {
     auto keys = bei::literalKeywords("我胸口痛了两个小时，建议做CT");
     bool chest = false, dur = false, ct = false;
     for (auto& k : keys) {
@@ -214,6 +221,11 @@ int main(int argc, char** argv) {
     auto w = bei::tpst("哪里不舒服肚子痛", "<1>哪里不舒服<2>肚子疼");  // 模型改了一个字：照样按位置转移
     CHECK(w.size() == 8 && w[0] == 1 && w[7] == 2);
     CHECK(bei::tpst("哪里不舒服肚子痛", "<1>今天天气很好<2>出去玩").empty());  // 改动太多：丢弃
+    const std::vector<bei::DiarSeg> voices{{1000, 1800, 1}, {1800, 2300, 2}, {2350, 2950, 2}};
+    CHECK(bei::dominantSpeaker(voices, 950, 1850) == 1);
+    CHECK(bei::dominantSpeaker(voices, 1750, 3000) == 2);
+    CHECK(bei::dominantSpeaker(voices, 1550, 2050) == 0);
+    CHECK(bei::dominantSpeaker(voices, 3000, 3500) == 0);
   }
   // ---- 计算器
   CHECK(bei::calc::compute("gcs", {{"e", 4}, {"v", 5}, {"m", 6}})["score"] == 15);
@@ -242,6 +254,11 @@ int main(int argc, char** argv) {
     ev2.setJournal(jd + "/rec-journal.bin");
     CHECK(ev2.recover() == 1005000);
     CHECK(ev2.verify()["seconds"] == 5);
+    std::vector<int16_t> aligned;
+    int rate = 0;
+    CHECK(ev2.clip(999700, 1005100, aligned, rate, true));
+    CHECK(rate == 16000 && aligned.size() == 86400);
+    CHECK(aligned.size() > 84800 && aligned[4799] == 0 && aligned[4800] == 123 && aligned[84799] == 123 && aligned[84800] == 0);
     st2.close();
     std::error_code e3;
     fs2::remove_all(jd, e3);
@@ -638,6 +655,7 @@ int main(int argc, char** argv) {
 
   json st = call(c, "agent.stats");
   std::printf("agent: %s\n", st["agent"].dump().c_str());
+  CHECK(call(c, "mode.setAi", {{"on", true}, {"acknowledged", true}})["ok"]);
   call(c, "recording.set", {{"on", true}});
   bei_core_destroy(c);
 
@@ -651,9 +669,14 @@ int main(int argc, char** argv) {
   c2 = bei_core_create(cfg.dump().c_str(), nullptr);
   CHECK(c2 != nullptr);
   if (c2) {
+    leg.core = c2;
+    bei_core_set_callbacks(c2, &leg, on_event, on_http, on_ocr);
+    CHECK(snap(c2)["mode"]["aiEnabled"] == true);
+    CHECK(call(c2, "agent.stats")["gateway"]["open"] == true);
     CHECK(call(c2, "encounter.list")["items"].size() >= 1);
     CHECK(snap(c2)["recording"]["on"] == true);  // RE-21：录音不自动关
     CHECK(snap(c2)["recording"]["needsNotice"] == false);
+    call(c2, "mode.setAi", {{"on", false}});
     bei_core_destroy(c2);
   }
 
