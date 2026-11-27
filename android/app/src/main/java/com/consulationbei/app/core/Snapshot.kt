@@ -11,6 +11,7 @@ data class Utterance(
     val labelGrey: Boolean, val speaker: Int, val low: Boolean, val revised: Boolean, val start: Long, val end: Long,
     val highlights: List<Highlight>,
     val uid: String = id, val part: Boolean = false, // DA-30：一句话拆成几段时，各段共用原句 uid
+    val cloud: Boolean = false, // DA-34：显示的是云端转写
 )
 
 data class ConflictRef(val id: String, val conflictId: String, val level: Int, val reason: String)
@@ -102,7 +103,7 @@ data class Snap(
                         u.optJSONArray("highlights").objs().map {
                             Highlight(it.optString("quote"), it.optString("bubbleId"), it.optInt("green"), it.optInt("orange"), it.optBoolean("grey"))
                         },
-                        u.optString("uid", u.optString("id")), u.optBoolean("part"),
+                        u.optString("uid", u.optString("id")), u.optBoolean("part"), u.optString("src") == "cloud",
                     )
                 },
                 coloringActive = o.optBoolean("coloringActive"),

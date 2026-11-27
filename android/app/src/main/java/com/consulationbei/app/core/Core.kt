@@ -148,7 +148,30 @@ object Core {
             conn.readTimeout = timeout
             r.optJSONObject("headers")?.let { h -> h.keys().forEach { k -> conn.setRequestProperty(k, h.getString(k)) } }
             val payload = r.optString("body")
-            if (payload.isNotEmpty()) {
+            val parts = r.optJSONArray("multipart")
+            if (parts != null) {
+                // DA-34：语音转文字按表单上传（file + model）
+                val boundary = "bei" + System.nanoTime()
+                conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                conn.doOutput = true
+                conn.outputStream.use { o ->
+                    for (i in 0 until parts.length()) {
+                        val p = parts.getJSONObject(i)
+                        o.write("--$boundary\r\n".toByteArray())
+                        if (p.has("filePath")) {
+                            o.write("Content-Disposition: form-data; name=\"${p.getString("name")}\"; filename=\"${p.optString("filename", "audio.wav")}\"\r\n".toByteArray())
+                            o.write("Content-Type: ${p.optString("contentType", "application/octet-stream")}\r\n\r\n".toByteArray())
+                            java.io.File(p.getString("filePath")).inputStream().use { it.copyTo(o) }
+                            o.write("\r\n".toByteArray())
+                        } else {
+                            o.write("Content-Disposition: form-data; name=\"${p.getString("name")}\"\r\n\r\n".toByteArray())
+                            o.write(p.optString("value").toByteArray(Charsets.UTF_8))
+                            o.write("\r\n".toByteArray())
+                        }
+                    }
+                    o.write("--$boundary--\r\n".toByteArray())
+                }
+            } else if (payload.isNotEmpty()) {
                 conn.doOutput = true
                 conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             }

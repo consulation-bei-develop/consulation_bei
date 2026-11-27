@@ -35,6 +35,9 @@ struct FakeLeg {
   std::string lastBody;
   std::vector<std::string> auths;
   std::vector<std::string> archive;
+  int sttCalls = 0;
+  bool sttFail = false;
+  json lastStt;
   int alarms = 0;
   bool fail = false;
 };
@@ -51,6 +54,23 @@ static void on_event(void* u, const char* ev) {
 static void on_http(void* u, int64_t id, const char* req) {
   auto* L = (FakeLeg*)u;
   json r = json::parse(req);
+  if (r.contains("multipart")) {  // DA-34：语音转文字，表单上传
+    std::string file;
+    for (auto& f : r["multipart"]) if (f.value("name", "") == "file") file = f.value("filePath", "");
+    std::vector<uint8_t> w;
+    bool ok = bei::read_file(file, w) && w.size() > 44 && !L->sttFail;
+    {
+      std::lock_guard<std::mutex> g(L->mu);
+      L->sttCalls++;
+      L->lastStt = r;
+    }
+    bei_core* c = L->core;
+    std::thread([c, id, ok] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      bei_core_http_done(c, id, ok ? 200 : 503, ok ? "{\"text\":\"云端转写的这一句\"}" : "busy");
+    }).detach();
+    return;
+  }
   json body = json::parse(r["body"].get<std::string>());
   std::string sys = body["messages"][0]["content"].is_string() ? body["messages"][0]["content"].get<std::string>() : "";
   std::string skill;
@@ -188,6 +208,7 @@ int main(int argc, char** argv) {
     json a = call(c, "settings.get")["data"]["api"];
     CHECK(a["baseUrl"] == "https://api.deepseek.com" && a["model"] == "deepseek-v4-pro" && a["fastModel"] == "deepseek-flash");
     CHECK(a["vision"]["routes"].size() == 1 && a["vision"]["routes"][0]["model"] == "deepseek-flash");
+    CHECK(a["stt"]["baseUrl"] == "https://api.siliconflow.cn/v1" && a["stt"]["model"] == "FunAudioLLM/SenseVoiceSmall");  // DA-34
     for (auto& sec : s["emr"]["sections"]) if (sec["key"] == "presentIllness") CHECK(sec["lines"] == 8);  // UI-76
   }
   CHECK(s["encounter"]["seq"] == 1);
@@ -374,6 +395,30 @@ int main(int argc, char** argv) {
     call(c, "debug.inject", {{"text", "基础模式下的新句子"}, {"speaker", 2}});
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     CHECK(leg.httpCalls == before);  // AR-52：不再有 AI 调用
+    {  // DA-34：AI 赋能模式下优先云端转写，失败回退本地
+      call(c, "mode.setAi", {{"on", true}, {"acknowledged", true}});
+      CHECK(waitFor([&] { return snap(c)["mode"]["agent"] == true; }));
+      call(c, "settings.set", {{"patch", {{"api", {{"stt", {{"apiKey", "sf-test"}}}}}}}});
+      call(c, "recording.set", {{"on", true}});
+      std::vector<int16_t> tone(16000 * 3, 300);
+      bei_core_feed_audio(c, tone.data(), (int32_t)tone.size(), 16000);
+      std::string su = call(c, "debug.inject", {{"text", "本地转写的这一句"}, {"speaker", 2}})["id"];
+      CHECK(waitFor([&] { json S_ = snap(c); for (auto& u : S_["utterances"]) if (u["uid"] == su && u["text"] == "云端转写的这一句" && u["src"] == "cloud") return true; return false; }));
+      { std::lock_guard<std::mutex> g(leg.mu); CHECK(leg.lastStt["url"] == "https://api.siliconflow.cn/v1/audio/transcriptions");
+        CHECK(leg.lastStt["headers"]["Authorization"] == "Bearer sf-test"); }
+      leg.sttFail = true;
+      bei_core_feed_audio(c, tone.data(), (int32_t)tone.size(), 16000);
+      std::string su2 = call(c, "debug.inject", {{"text", "云端失败时的本地句子"}, {"speaker", 2}})["id"];
+      CHECK(waitFor([&] { std::lock_guard<std::mutex> g(leg.mu); return leg.sttCalls >= 2; }));
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      json S2 = snap(c);
+      for (auto& u : S2["utterances"]) if (u["uid"] == su2) { CHECK(u["text"] == "云端失败时的本地句子"); CHECK(u["src"] == "local"); }
+      CHECK(S2["mode"]["state"] == "ai");  // 语音转文字失败不计入降级
+      leg.sttFail = false;
+      call(c, "recording.set", {{"on", false}});
+      call(c, "mode.setAi", {{"on", false}});
+      CHECK(waitFor([&] { return snap(c)["mode"]["agent"] == false; }));
+    }
     // 连续失败降级（AR-36）
     leg.fail = true;
     call(c, "mode.setAi", {{"on", true}, {"acknowledged", true}});

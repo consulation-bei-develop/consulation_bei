@@ -112,6 +112,8 @@ json Engine::defaultSettings() const {
                    {"modelVision", false}, {"extraBody", {{"fast", {{"thinking", {{"type", "disabled"}}}}}}},
                    {"vision", {{"routes", json::array({{{"name", "DeepSeek Flash 识图"}, {"baseUrl", "https://api.deepseek.com"},
                                                          {"apiKey", ""}, {"model", "deepseek-flash"}, {"useMainKey", true}}})}}},
+                   {"stt", {{"baseUrl", "https://api.siliconflow.cn/v1"}, {"path", "/audio/transcriptions"}, {"apiKey", ""},
+                            {"model", "FunAudioLLM/SenseVoiceSmall"}}},  // DA-34：语音转文字，默认按硅基流动格式
                    {"hourlyLimit", 600}}},
           {"recordingOn", false}, {"recordingNoticeShown", false},
           {"autoSplit", true}, {"template", "emergency-default"}, {"searchEngine", "bing"},
@@ -523,6 +525,7 @@ void Engine::addUtterance(const std::string& text, int64_t start, int64_t end, i
   persist();
   emitSnapshot();
   if (kind == "speech") toAgent({{"type", "utterance"}, {"id", u["id"]}, {"count", utts_.size()}});
+  if (kind == "speech" && aiActive()) cloudTranscribe(u);
 }
 
 // ---------------------------------------------------------------- 气泡
@@ -849,6 +852,7 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
     auto mask = [](json& o) { if (o.contains("apiKey")) { o["hasKey"] = !o["apiKey"].get<std::string>().empty(); o["apiKey"] = ""; } };
     mask(s["api"]);
     mask(s["api"]["vision"]);
+    if (s["api"].contains("stt")) mask(s["api"]["stt"]);
     if (s["api"]["vision"].contains("routes")) for (auto& r : s["api"]["vision"]["routes"]) mask(r);
     return {{"ok", true}, {"data", s}};
   }
@@ -856,6 +860,8 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
     json patch = p.value("patch", json::object());
     // 空密钥表示“不修改”
     if (patch.contains("api") && patch["api"].contains("apiKey") && patch["api"]["apiKey"] == "") patch["api"].erase("apiKey");
+    if (patch.contains("api") && patch["api"].contains("stt") && patch["api"]["stt"].contains("apiKey") && patch["api"]["stt"]["apiKey"] == "")
+      patch["api"]["stt"].erase("apiKey");
     if (patch.contains("api") && patch["api"].contains("vision") && patch["api"]["vision"].contains("apiKey") && patch["api"]["vision"]["apiKey"] == "")
       patch["api"]["vision"].erase("apiKey");
     // 识图通道整表替换；留空的密钥沿用同一位置原来的密钥（AG-46）
@@ -1458,7 +1464,9 @@ json Engine::contextForAgent(const json& p) {
   for (auto& u : utts_) {
     std::string kind = u.value("kind", "speech");
     if (kind == "mark") continue;
-    json l = {{"id", u["id"]}, {"text", u.contains("revised") ? u["revised"] : u["text"]}};
+    std::string cuid = u["id"];
+    json l = {{"id", u["id"]}, {"text", u.contains("revised") ? u["revised"]
+                                       : (enc_.contains("cloudText") && enc_["cloudText"].contains(cuid)) ? enc_["cloudText"][cuid] : u["text"]}};
     if (kind == "speech") {
       l["speaker"] = enc_["speakers"].value(std::to_string(u.value("speaker", 0)), 0);
       l["role"] = roleLabel(u);
@@ -1877,8 +1885,11 @@ json Engine::buildRows(bool withSpeakers) {
   };
   for (auto& u : utts_) {
     std::string kind = u.value("kind", "speech");
-    std::string text = u.contains("revised") ? u["revised"].get<std::string>() : u.value("text", "");
     std::string uid = u["id"];
+    std::string text = u.contains("revised") ? u["revised"].get<std::string>()
+                       : (enc_.contains("cloudText") && enc_["cloudText"].contains(uid)) ? enc_["cloudText"][uid].get<std::string>()
+                                                                                       : u.value("text", "");
+    bool cloud = !u.contains("revised") && enc_.contains("cloudText") && enc_["cloudText"].contains(uid);
     bool split = withSpeakers && kind == "speech" && enc_.contains("parts") && enc_["parts"].contains(uid) && !u.contains("revised");
     if (split) {
       int k = 0;
@@ -1893,7 +1904,8 @@ json Engine::buildRows(bool withSpeakers) {
       continue;
     }
     json v = {{"id", uid}, {"uid", uid}, {"start", u.value("start", (int64_t)0)}, {"end", u.value("end", (int64_t)0)},
-              {"kind", kind}, {"text", text}, {"revised", u.contains("revised")}, {"low", u.value("conf", 1.0) < 0.35}};
+              {"kind", kind}, {"text", text}, {"revised", u.contains("revised")}, {"low", !cloud && u.value("conf", 1.0) < 0.35},
+              {"src", cloud ? "cloud" : "local"}};
     if (kind == "speech") speakerFields(v, u.value("speaker", 0));
     json hl = highlightsFor(u, text);
     if (!hl.empty()) v["highlights"] = hl;
@@ -2020,7 +2032,9 @@ void Engine::applyDiar(const std::vector<DiarSeg>& segs, int64_t from, int64_t t
       else runs.push_back({a, b, g});
     }
     if (runs.size() < 2) { enc_["parts"].erase(uid); continue; }
-    std::u32string t32 = utf8_to_u32(u.contains("revised") ? u["revised"].get<std::string>() : u.value("text", ""));
+    std::u32string t32 = utf8_to_u32(u.contains("revised") ? u["revised"].get<std::string>()
+                                     : (enc_.contains("cloudText") && enc_["cloudText"].contains(uid)) ? enc_["cloudText"][uid].get<std::string>()
+                                                                                                     : u.value("text", ""));
     int64_t dur = 0;
     for (auto& r : runs) dur += std::get<1>(r) - std::get<0>(r);
     json parts = json::array();
@@ -2039,6 +2053,38 @@ void Engine::applyDiar(const std::vector<DiarSeg>& segs, int64_t from, int64_t t
   }
   // 3. 本地编号按首次出现重排（角色1、角色2…）
   for (auto& u : utts_) if (u.value("kind", "speech") == "speech") roleLabel(u);
+}
+
+// ---------------------------------------------------------------- 云端语音转文字（DA-34）
+// AI 赋能模式且配了语音转文字时，把这一句的录音送去云端；成功就显示云端文字，失败照用本地，不影响任何别的功能
+void Engine::cloudTranscribe(const json& u) {
+  if (!gw_.sttReady()) return;
+  std::vector<int16_t> pcm;
+  int rate = 16000;
+  if (!ev_.clip(u.value("start", (int64_t)0) - 200, u.value("end", (int64_t)0) + 300, pcm, rate) || pcm.size() < 3200) return;
+  auto wav = make_wav(pcm.data(), pcm.size(), rate);
+  std::string uid = u["id"];
+  std::string path = join_path(cfg_.value("cacheDir", join_path(cfg_.value("dataDir", "."), "cache")), "stt-" + uid + ".wav");
+  if (!write_file(path, wav.data(), wav.size())) return;
+  std::string encId = enc_["id"];
+  int64_t ms = (int64_t)pcm.size() * 1000 / rate;
+  std::string err = gw_.request({{"target", "stt"}, {"file", path}, {"ms", ms}}, [this, uid, encId, path](int st, const std::string& body) {
+    remove_file(path);
+    if (st < 200 || st >= 300) return;  // 回退本地：什么都不改
+    json r = json::parse(body, nullptr, false);
+    std::string text = r.is_object() ? r.value("text", "") : "";
+    if (text.empty()) return;
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    if (enc_["id"] != encId) return;
+    enc_["cloudText"][uid] = text;
+    if (enc_.contains("parts") && enc_["parts"].contains(uid) && enc_["parts"][uid][0].value("source", "") != "content") {
+      enc_["parts"].erase(uid);  // 拆段按新文字重算
+      lastDiarCount_ = 0;
+    }
+    persist();
+    emitSnapshot();
+  });
+  if (!err.empty()) remove_file(path);
 }
 
 }  // namespace bei

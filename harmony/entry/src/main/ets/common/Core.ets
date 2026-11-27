@@ -11,7 +11,8 @@ import { vibrator } from '@kit.SensorServiceKit';
 import { CallResult, CoreEvent, Snap } from './Model';
 import { Ocr, Recorder } from './Media';
 
-interface HttpReq { url: string; method: string; headers: Record<string, string>; body: string; timeoutMs: number }
+interface FormPart { name: string; value?: string; filePath?: string; filename?: string; contentType?: string }
+interface HttpReq { url: string; method: string; headers: Record<string, string>; body: string; timeoutMs: number; multipart?: FormPart[] }
 
 export class Core {
   static handle: number = 0;
@@ -116,10 +117,19 @@ export class Core {
   private static onHttp = (id: number, request: string): void => {
     const r = JSON.parse(request) as HttpReq;
     const client = http.createHttp();
+    const form: http.MultiFormData[] = [];
+    if (r.multipart) { // DA-34：语音转文字按表单上传
+      r.headers['content-type'] = 'multipart/form-data';
+      for (const p of r.multipart) {
+        if (p.filePath) form.push({ name: p.name, contentType: p.contentType ?? 'application/octet-stream', remoteFileName: p.filename ?? 'audio.wav', filePath: p.filePath });
+        else form.push({ name: p.name, contentType: 'text/plain', data: p.value ?? '' });
+      }
+    }
     client.request(r.url, {
       method: r.method === 'GET' ? http.RequestMethod.GET : http.RequestMethod.POST,
       header: r.headers,
-      extraData: r.body,
+      extraData: r.multipart ? undefined : r.body,
+      multiFormDataList: r.multipart ? form : undefined,
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: 15000,
       readTimeout: r.timeoutMs

@@ -177,12 +177,17 @@ private fun ApiPage(onClose: () -> Unit) {
     var vision by remember { mutableStateOf(false) }
     var limit by remember { mutableStateOf("600") }
     var hasKey by remember { mutableStateOf(false) }
+    var sttBase by remember { mutableStateOf("") }
+    var sttKey by remember { mutableStateOf("") }
+    var sttModel by remember { mutableStateOf("") }
+    var sttHasKey by remember { mutableStateOf(false) }
     val routes = remember { androidx.compose.runtime.mutableStateListOf<RouteEdit>() }
     LaunchedEffect(Unit) {
         Core.send("settings.get") { r ->
             val a = r.optJSONObject("data")?.optJSONObject("api") ?: return@send
             base = a.optString("baseUrl"); model = a.optString("model"); fast = a.optString("fastModel")
             vision = a.optBoolean("modelVision"); limit = a.optInt("hourlyLimit", 600).toString(); hasKey = a.optBoolean("hasKey")
+            a.optJSONObject("stt")?.let { t -> sttBase = t.optString("baseUrl"); sttModel = t.optString("model"); sttHasKey = t.optBoolean("hasKey") }
             routes.clear()
             val rs = a.optJSONObject("vision")?.optJSONArray("routes") ?: JSONArray()
             for (i in 0 until rs.length()) {
@@ -201,6 +206,7 @@ private fun ApiPage(onClose: () -> Unit) {
             val api = JSONObject().put("baseUrl", base.trim()).put("apiKey", key.trim()).put("model", model.trim())
                 .put("fastModel", fast.trim()).put("modelVision", vision).put("hourlyLimit", limit.toIntOrNull() ?: 600)
                 .put("vision", JSONObject().put("routes", rs))
+                .put("stt", JSONObject().put("baseUrl", sttBase.trim()).put("model", sttModel.trim()).put("apiKey", sttKey.trim()))
             Core.send("settings.set", JSONObject().put("patch", JSONObject().put("api", api))) { if (it.optBoolean("ok")) onClose() }
         }
     }) {
@@ -214,6 +220,12 @@ private fun ApiPage(onClose: () -> Unit) {
             CupertinoSwitch(vision, { vision = it })
         }
         Field(limit, { limit = it }, hint = "每小时调用上限")
+        // DA-34：语音转文字。默认按硅基流动的格式填好，只差密钥
+        Txt("语音转文字（AI 赋能模式下优先用它，失败或没填密钥时用本地识别）", bold = true, size = 14)
+        Txt("默认是硅基流动：表单上传录音，返回文字。发出去的是录音本身。", size = 12, color = Tokens.secondaryLabel)
+        Field(sttBase, { sttBase = it }, hint = "服务地址，如 https://api.siliconflow.cn/v1")
+        Field(sttKey, { sttKey = it }, hint = if (sttHasKey) "密钥已保存（留空不修改）" else "密钥")
+        Field(sttModel, { sttModel = it }, hint = "模型，如 FunAudioLLM/SenseVoiceSmall")
         Txt("视觉桥识图通道（主模型只认文字时，由它把图片读成文字证据）", bold = true, size = 14)
         Txt("按顺序尝试：密钥失效或限流换下一把密钥，其他失败换下一条通道。同一通道可填多把密钥，用逗号隔开。", size = 12, color = Tokens.secondaryLabel)
         routes.forEachIndexed { i, r ->

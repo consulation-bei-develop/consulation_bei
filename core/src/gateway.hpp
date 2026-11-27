@@ -30,6 +30,7 @@ class Gateway {
   void complete(int64_t id, int status, const std::string& body);
   json visionSource() const;         // PI-25：model / plugin / none
   json visionRoutes() const;         // AG-46：识图通道列表（不含密钥）
+  bool sttReady() const;             // DA-34：语音转文字已配置
   json stats() const;
 
  private:

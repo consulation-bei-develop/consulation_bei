@@ -192,6 +192,7 @@ private fun UtteranceRow(s: Snap, u: Utterance, onLong: () -> Unit) {
                 Column(Modifier.weight(1f)) {
                     BasicText(text, style = TextStyle(color = if (u.low) Tokens.greyed else Tokens.label, fontSize = 16.sp))
                     if (u.low) Tag("听不清", Tokens.greyed) // UI-65
+                    if (u.cloud) Txt("云端转写", size = 11, color = Tokens.secondaryLabel)
                 }
             }
         }

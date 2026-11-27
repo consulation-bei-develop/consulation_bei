@@ -47,6 +47,12 @@ json Gateway::visionSource() const {
   return {{"source", "none"}};
 }
 
+bool Gateway::sttReady() const {
+  std::lock_guard<std::mutex> g(mu_);
+  json st = api_.value("stt", json::object());
+  return open_ && !st.value("baseUrl", "").empty() && !st.value("apiKey", "").empty() && !st.value("model", "").empty();
+}
+
 json Gateway::visionRoutes() const {
   std::lock_guard<std::mutex> g(mu_);
   json out = json::array();
@@ -84,8 +90,28 @@ static void deidMessages(json& body, int& replaced) {
 std::string Gateway::request(const json& spec, Done done) {
   std::unique_lock<std::mutex> lk(mu_);
   if (!open_) return "基础模式：AI 接口无效";
-  if (degraded_) return "AI 暂不可用（已降级，需医生确认后恢复）";
   std::string target = spec.value("target", "llm");
+  if (target == "stt") {  // DA-34：云端语音转文字，表单上传 file + model
+    json st = api_.value("stt", json::object());
+    std::string base = st.value("baseUrl", ""), key = st.value("apiKey", "");
+    if (base.empty() || key.empty() || st.value("model", "").empty()) return "未配置语音转文字";
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    json req = {{"url", base + st.value("path", "/audio/transcriptions")}, {"method", "POST"},
+                {"headers", {{"Authorization", "Bearer " + key}}},
+                {"multipart", {{{"name", "model"}, {"value", st.value("model", "")}},
+                               {{"name", "file"}, {"filePath", spec.value("file", "")}, {"filename", "audio.wav"}, {"contentType", "audio/wav"}}}},
+                {"timeoutMs", spec.value("timeoutMs", 30000)}};
+    int64_t id = nextId_++;
+    pending_[id] = std::move(done);
+    visionIds_.insert(id);  // 与识图通道一样，失败不计入主模型降级
+    auto http = http_;
+    lk.unlock();
+    store_.audit("ai.request", {{"target", "stt"}, {"ms", spec.value("ms", 0)}});
+    if (http) http(id, req);
+    else complete(id, 0, "no http host");
+    return "";
+  }
+  if (degraded_) return "AI 暂不可用（已降级，需医生确认后恢复）";
   json cfg = api_;
   std::string key = api_.value("apiKey", "");
   if (target == "vision") {

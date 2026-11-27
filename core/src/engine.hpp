@@ -119,6 +119,7 @@ class Engine {
   int64_t lastDiarRun_ = 0, lastDiarMs_ = 0;
   size_t lastDiarCount_ = 0;
   int diarRuns_ = 0;
+  void cloudTranscribe(const json& u);  // DA-34
 };
 
 }  // namespace bei

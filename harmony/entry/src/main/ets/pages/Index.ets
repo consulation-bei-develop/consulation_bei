@@ -96,6 +96,9 @@ struct Index {
   @State visionBase: string = '';
   @State visionModel: string = '';
   @State visionKey: string = '';
+  @State sttBase: string = '';
+  @State sttModel: string = '';
+  @State sttKey: string = '';
   private webController: WebviewController = new WebviewController();
   private aiDialog: CustomDialogController = new CustomDialogController({
     builder: AiWarningDialog({ onConfirm: (t: string) => {
@@ -360,6 +363,9 @@ struct Index {
     this.visionBase = routes.length > 0 ? routes[0].baseUrl ?? '' : '';
     this.visionModel = routes.length > 0 ? routes[0].model ?? '' : '';
     this.visionKey = '';
+    this.sttBase = data?.api?.stt?.baseUrl ?? '';
+    this.sttModel = data?.api?.stt?.model ?? '';
+    this.sttKey = '';
     this.menuPage = 'api';
   }
 
@@ -370,6 +376,10 @@ struct Index {
       TextInput({ text: this.apiBase, placeholder: '服务地址，如 https://api.example.com/v1' }).onChange((v: string) => { this.apiBase = v; })
       TextInput({ text: this.apiKey, placeholder: '密钥（留空不修改）' }).type(InputType.Password).onChange((v: string) => { this.apiKey = v; })
       TextInput({ text: this.apiModel, placeholder: '模型' }).onChange((v: string) => { this.apiModel = v; })
+      Text('语音转文字（AI 赋能模式优先用它，失败回退本地，DA-34）').fontSize(14).fontWeight(FontWeight.Medium)
+      TextInput({ text: this.sttBase, placeholder: '服务地址，如 https://api.siliconflow.cn/v1' }).onChange((v: string) => { this.sttBase = v; })
+      TextInput({ text: this.sttKey, placeholder: '密钥（留空不修改）' }).type(InputType.Password).onChange((v: string) => { this.sttKey = v; })
+      TextInput({ text: this.sttModel, placeholder: '模型，如 FunAudioLLM/SenseVoiceSmall' }).onChange((v: string) => { this.sttModel = v; })
       Text('视觉桥识图通道（主模型只认文字时用它读图，AG-46）').fontSize(14).fontWeight(FontWeight.Medium)
       TextInput({ text: this.visionBase, placeholder: '识图服务地址' }).onChange((v: string) => { this.visionBase = v; })
       TextInput({ text: this.visionModel, placeholder: '识图模型' }).onChange((v: string) => { this.visionModel = v; })
@@ -378,7 +388,8 @@ struct Index {
         const route: Record<string, Object> = { 'name': this.visionModel, 'baseUrl': this.visionBase.trim(), 'model': this.visionModel.trim(),
           'apiKey': this.visionKey.trim(), 'useMainKey': true };
         const vision: Record<string, Object> = { 'routes': this.visionBase.trim().length > 0 ? [route] : [] };
-        const api: Record<string, Object> = { 'baseUrl': this.apiBase.trim(), 'apiKey': this.apiKey.trim(), 'model': this.apiModel.trim(), 'vision': vision };
+        const stt: Record<string, string> = { 'baseUrl': this.sttBase.trim(), 'model': this.sttModel.trim(), 'apiKey': this.sttKey.trim() };
+        const api: Record<string, Object> = { 'baseUrl': this.apiBase.trim(), 'apiKey': this.apiKey.trim(), 'model': this.apiModel.trim(), 'vision': vision, 'stt': stt };
         const patch: Record<string, Object> = { 'api': api };
         Core.send('settings.set', { 'patch': patch } as Record<string, Object>);
         this.menuPage = 'root';
@@ -484,6 +495,7 @@ interface RecordBrief { chief?: string; dx?: string; name?: string }
 interface RecordItem { id: string; seq: number; startedAt: number; brief?: RecordBrief }
 interface RouteView { baseUrl?: string; model?: string }
 interface VisionView { routes?: RouteView[] }
-interface ApiView { baseUrl?: string; model?: string; vision?: VisionView }
+interface SttView { baseUrl?: string; model?: string }
+interface ApiView { baseUrl?: string; model?: string; vision?: VisionView; stt?: SttView }
 interface SettingsView { api?: ApiView }
 interface VerifyView { ok: boolean; segments: number; badSegments?: number[] }
