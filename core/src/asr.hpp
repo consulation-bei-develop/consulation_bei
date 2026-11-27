@@ -28,12 +28,15 @@ class Asr {
   bool ready() const { return ready_; }
   void feed(const int16_t* pcm, size_t n, int64_t startMs);
   void flush();  // 录音关闭时把正在说的一句收尾
+  // UI-83：长按底栏说的那一段，单独识别一次（不进转录）
+  std::string recognize(const std::vector<int16_t>& pcm, int timeoutMs);
   json status() const;
 
  private:
   void loop();
   void decodeChunk(const std::vector<float>& f, int64_t startMs);
   void finishUtterance(int64_t endMs);
+  std::string rescore(const std::vector<float>& pcm, int64_t deadlineMs);  // DA-38
   int assignSpeaker(const std::vector<float>& pcm);
 
   OnFinal onFinal_;
@@ -56,7 +59,8 @@ class Asr {
   // 当前这句话
   std::string partial_;
   int64_t uttStartMs_ = -1, lastMs_ = 0;
-  std::vector<float> uttPcm_;
+  std::vector<float> uttPcm_, preroll_;
+  float peakRms_ = 0;
   // 说话人聚类
   std::vector<std::vector<float>> centroids_;
   std::vector<int> counts_;

@@ -38,6 +38,21 @@ export class Recorder {
     await Recorder.start(ctx);
   }
 
+  // DA-36：系统通话音源只作调试对比，默认仍用识别音源
+  private static captureSource(): audio.SourceType {
+    try {
+      const r = Core.call('settings.get');
+      if (r.data === undefined) return audio.SourceType.SOURCE_TYPE_VOICE_RECOGNITION;
+      const data = r.data as Record<string, Object>;
+      const raw = data['audioFront'];
+      if (raw === undefined) return audio.SourceType.SOURCE_TYPE_VOICE_RECOGNITION;
+      const af = raw as Record<string, Object>;
+      if (af['systemNs'] === true) return audio.SourceType.SOURCE_TYPE_VOICE_COMMUNICATION;
+    } catch (e) {
+    }
+    return audio.SourceType.SOURCE_TYPE_VOICE_RECOGNITION;
+  }
+
   static async start(ctx: common.UIAbilityContext): Promise<boolean> {
     if (Recorder.capturer) return true;
     if (!(await Recorder.ensurePermission(ctx))) return false;
@@ -58,7 +73,7 @@ export class Recorder {
         sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
         encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
       },
-      capturerInfo: { source: audio.SourceType.SOURCE_TYPE_VOICE_RECOGNITION, capturerFlags: 0 }
+      capturerInfo: { source: this.captureSource(), capturerFlags: 0 }
     };
     const c = await audio.createAudioCapturer(options);
     c.on('readData', (buf: ArrayBuffer) => Core.feedAudio(buf));

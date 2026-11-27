@@ -250,3 +250,35 @@ object Archive {
         return if (n > 0) out else null
     }
 }
+
+/** UI-83：录音总开关关着时，长按底栏说话要临时开一次麦克风；录音开着时由录音服务送音频，这里不开。 */
+object VoiceCapture {
+    @Volatile private var running = false
+
+    @android.annotation.SuppressLint("MissingPermission")
+    fun start() {
+        if (running) return
+        running = true
+        kotlin.concurrent.thread(name = "bei-voice") {
+            val rate = 16000
+            val min = android.media.AudioRecord.getMinBufferSize(rate, android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT)
+            val rec = runCatching {
+                android.media.AudioRecord(android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, android.media.AudioFormat.CHANNEL_IN_MONO,
+                    android.media.AudioFormat.ENCODING_PCM_16BIT, maxOf(min, rate))
+            }.getOrNull()
+            if (rec == null || rec.state != android.media.AudioRecord.STATE_INITIALIZED) { rec?.release(); running = false; return@thread }
+            val buf = ShortArray(rate / 10)
+            runCatching { rec.startRecording() }
+            while (running) {
+                val n = rec.read(buf, 0, buf.size)
+                if (n > 0) com.consulationbei.app.core.Core.feedAudio(buf, n) else if (n < 0) break
+            }
+            runCatching { rec.stop() }
+            rec.release()
+            running = false
+        }
+    }
+
+    fun stop() { running = false }
+}
+

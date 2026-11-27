@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,7 +43,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -107,9 +109,23 @@ fun TranscriptPane(s: Snap, modifier: Modifier) {
     val scope = rememberCoroutineScope()
     var menuFor by remember { mutableStateOf<Utterance?>(null) }
     var linkPicker by remember { mutableStateOf(false) }
-    val atBottom by remember { derivedStateOf { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 >= list.layoutInfo.totalItemsCount - 2 } }
-    // UI-18：新内容自动滚到底；医生往上翻时暂停，显示“回到最新”
-    LaunchedEffect(s.utterances.size, partial) { if (atBottom && s.utterances.isNotEmpty()) list.scrollToItem(s.utterances.size + 1) }
+    // UI-18：滑到底之后一直贴着底部。列表变长不算往上翻；只有医生把视口往上挪才暂停。
+    var stick by remember { mutableStateOf(true) }
+    var prevFirst by remember { mutableStateOf(0) }
+    LaunchedEffect(list) {
+        snapshotFlow { Triple(list.firstVisibleItemIndex, list.isScrollInProgress, list.canScrollForward) }
+            .collect { (first, scrolling, canForward) ->
+                if (scrolling && first < prevFirst) stick = false
+                if (!scrolling && !canForward) stick = true
+                prevFirst = first
+            }
+    }
+    LaunchedEffect(s.utterances.size, partial, stick) {
+        if (stick && !list.isScrollInProgress) {
+            val last = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+            list.scrollToItem(last)
+        }
+    }
     Box(modifier.background(Tokens.surface, RoundedCornerShape(Tokens.radiusCard.dp))) {
         LazyColumn(state = list, modifier = Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             item {
@@ -125,8 +141,11 @@ fun TranscriptPane(s: Snap, modifier: Modifier) {
             items(s.utterances, key = { it.id }) { u -> UtteranceRow(s, u, onLong = { menuFor = u }) }
             item { if (partial.isNotEmpty()) CupertinoText(partial, color = Tokens.greyed, fontSize = 15.sp, fontStyle = FontStyle.Italic) }
         }
-        if (!atBottom && s.utterances.size > 5) Box(Modifier.align(Alignment.BottomCenter).padding(8.dp)) {
-            SmallButton("回到最新") { scope.launch { list.scrollToItem(s.utterances.size + 1) } }
+        if (!stick && s.utterances.size > 5) Box(Modifier.align(Alignment.BottomCenter).padding(8.dp)) {
+            SmallButton("回到最新") {
+                stick = true
+                scope.launch { list.scrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) }
+            }
         }
         if (s.utterances.isEmpty() && partial.isEmpty()) Txt(
             if (s.recordingOn) "正在听……" else "打开“录音”开始转录",
@@ -171,6 +190,10 @@ private fun UtteranceRow(s: Snap, u: Utterance, onLong: () -> Unit) {
                 if (u.label.isNotEmpty()) {
                     val color = roleColor(u.label, u.speaker)
                     Tag(u.label, if (u.labelGrey) Tokens.greyed else color, Modifier.width(54.dp))
+                    Spacer(Modifier.width(6.dp))
+                }
+                if (u.review == "timeout") {
+                    Tag("待核", Tokens.secondaryLabel)
                     Spacer(Modifier.width(6.dp))
                 }
                 val text = buildAnnotatedString {
@@ -256,6 +279,7 @@ fun BubblePane(s: Snap, onOrange: (String) -> Unit) {
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (!s.coloringActive && keyword.isNotEmpty()) item { Txt("关键词超过 3 个后开始上色", size = 12, color = Tokens.secondaryLabel) }
+        if (s.aiActive && pending.isEmpty()) item { StandbyChip() } // UI-84：没有待处理气泡时留一个“待命中”
         items(suspects, key = { it.id }) { b -> BubbleChip(s, b, onOrange) }
         items(exams, key = { it.id }) { b -> BubbleChip(s, b, onOrange) }
         items(keyword, key = { it.id }) { b -> BubbleChip(s, b, onOrange) }
@@ -278,7 +302,7 @@ fun BubblePane(s: Snap, onOrange: (String) -> Unit) {
     }
 }
 
-/** UI-25、UI-26、UI-27：气泡上色、级数角标与图标（色弱友好）、两色流动；疑似虚线边框、检查建议另一样式。 */
+/** UI-25 ~ UI-27、UI-84、UI-85：两行式气泡；级别只靠颜色，级数放大成同色相的底纹数字；右上角保留色弱图标。 */
 @Composable
 private fun BubbleChip(s: Snap, b: Bubble, onOrange: (String) -> Unit) {
     val g = b.green
@@ -298,14 +322,23 @@ private fun BubbleChip(s: Snap, b: Bubble, onOrange: (String) -> Unit) {
         else -> Brush.horizontalGradient(listOf(Tokens.background, Tokens.background))
     }
     val accepted = b.status == "accepted"
+    val shape = RoundedCornerShape(Tokens.radiusBubble.dp)
     val border = when (b.kind) {
-        "suspect" -> Modifier.border(1.5.dp, Tokens.accentAi, RoundedCornerShape(Tokens.radiusBubble.dp))
-        "exam" -> Modifier.border(1.dp, Tokens.accent, RoundedCornerShape(Tokens.radiusBubble.dp))
+        "suspect" -> Modifier.border(1.5.dp, Tokens.accentAi, shape)
+        "exam" -> Modifier.border(1.dp, Tokens.accent, shape)
         else -> Modifier
     }
+    val dark = !b.grey && maxOf(g, o) >= 8
+    val line2 = when {
+        accepted -> "已加入病历 · ${sectionNames[b.section] ?: ""}"
+        b.kind == "exam" -> if (b.basis.isNotEmpty()) "依据：${b.basis}" else "建议完善"
+        b.kind == "suspect" -> if (b.basis.isNotEmpty()) "支撑：${b.basis}" else "点选后推出检查建议"
+        o > 0 && b.conflictsWith.isNotEmpty() -> "与“${s.bubble(b.conflictsWith[0].id)?.text ?: ""}”说法不一"
+        else -> listOf(sectionNames[b.section] ?: "", b.origin).filter { it.isNotEmpty() }.joinToString(" · ")
+    }.let { if (b.mustExclude) "治疗前须排除 · $it" else it }
     var menu by remember { mutableStateOf(false) }
     Box(
-        Modifier.fillMaxWidth().then(border).background(brush, RoundedCornerShape(Tokens.radiusBubble.dp)).combinedClickable(
+        Modifier.fillMaxWidth().height(58.dp).then(border).clip(shape).background(brush).combinedClickable(
             onClick = {
                 when {
                     accepted -> {}
@@ -314,23 +347,37 @@ private fun BubbleChip(s: Snap, b: Bubble, onOrange: (String) -> Unit) {
                 }
             },
             onLongClick = { menu = true },
-        ).padding(start = 10.dp, end = 30.dp, top = 8.dp, bottom = 8.dp),
+        ),
     ) {
-        Column {
-            val prefix = when (b.kind) { "suspect" -> "◇ "; "exam" -> "⚗ "; "manual" -> "✎ "; "image" -> "▣ "; else -> "" }
-            Txt(prefix + b.text, size = 15, bold = b.kind == "suspect", color = if (b.grey) Tokens.secondaryLabel else Tokens.label)
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (g > 0) Tag("◆绿$g", if (b.grey) Tokens.greyed else Color(0xFF1E8536))
-                if (o > 0) Tag("⚠橘$o", if (b.grey) Tokens.greyed else Color(0xFFB34700))
-                if (b.mustExclude) Tag("治疗前须排除", Tokens.danger)
-                if (b.reappeared && o == 0) Tag("已追问", Tokens.secondaryLabel)
-                if (b.credibility.isNotEmpty() && b.credibility != "可靠") Tag(b.credibility, Tokens.secondaryLabel)
-                if (accepted) Tag("已加入", Tokens.newSave)
-            }
-            if (b.kind == "exam" && b.basis.isNotEmpty()) Txt("依据：${b.basis}", size = 12, color = Tokens.secondaryLabel)
+        // UI-85：级数做底纹，同色相，明暗差约 18%
+        if (!b.grey && b.kind != "suspect" && b.kind != "exam") {
+            @Composable fun Digit(n: Int, base: Color, m: Modifier) = BasicText(
+                n.toString(), m,
+                style = TextStyle(fontSize = 54.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                    color = if (n >= 8) lerp(base, Color.White, 0.22f) else lerp(base, Color.Black, 0.16f)),
+            )
+            if (both) {
+                Row(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterEnd) { Digit(g, gc, Modifier.padding(end = 4.dp)) }
+                    Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterEnd) { Digit(o, oc, Modifier.padding(end = 4.dp)) }
+                }
+            } else if (g > 0) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) { Digit(g, gc, Modifier.padding(end = 4.dp)) }
+            else if (o > 0) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) { Digit(o, oc, Modifier.padding(end = 4.dp)) }
         }
-        if (!accepted) Box(Modifier.align(Alignment.TopEnd).size(28.dp).clickable { Core.send("bubble.reject", "id" to b.id) }
-            .padding(end = 0.dp), contentAlignment = Alignment.Center) { Txt("✕", size = 14, color = Tokens.secondaryLabel) }
+        Column(Modifier.padding(start = 10.dp, end = 40.dp, top = 7.dp)) {
+            val prefix = when (b.kind) { "suspect" -> "◇ "; "exam" -> "⚗ "; "manual" -> "✎ "; "image" -> "▣ "; else -> "" }
+            Txt(prefix + b.text, size = 15, bold = true, maxLines = 1,
+                color = when { b.grey -> Tokens.secondaryLabel; dark -> Color.White; b.kind == "suspect" -> Tokens.accentAi; else -> Tokens.label })
+            Txt(line2, size = 12, maxLines = 1, color = if (dark) Color.White.copy(alpha = 0.85f) else Tokens.secondaryLabel)
+        }
+        Row(Modifier.align(Alignment.TopEnd).padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            // 色弱提示：颜色之外的小图标（UI-25）
+            if (o > 0) Txt("⚠", size = 11, color = if (dark) Color.White else Color(0xFFB34700))
+            else if (g > 0) Txt("◆", size = 11, color = if (dark) Color.White else Color(0xFF1E8536))
+            if (!accepted) Box(Modifier.size(26.dp).clickable { Core.send("bubble.reject", "id" to b.id) }, contentAlignment = Alignment.Center) {
+                Txt("✕", size = 13, color = if (dark) Color.White else Tokens.secondaryLabel)
+            } else Spacer(Modifier.width(8.dp))
+        }
     }
     if (menu) Sheet(b.text, onDismiss = { menu = false }) {
         b.detail.forEach { d -> Txt("${d.disease}：绿${d.level}  ${d.reason}", size = 14) }
@@ -342,6 +389,19 @@ private fun BubbleChip(s: Snap, b: Bubble, onOrange: (String) -> Unit) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             sectionNames.forEach { (k, v) -> Choice(v, b.section == k) { Core.send("bubble.move", "id" to b.id, "section" to k) } }
         }
+    }
+}
+
+/** UI-84：占位气泡。 */
+@Composable
+private fun StandbyChip() {
+    Column(
+        Modifier.fillMaxWidth().height(58.dp)
+            .border(1.dp, Tokens.greyed, RoundedCornerShape(Tokens.radiusBubble.dp))
+            .padding(start = 10.dp, top = 7.dp),
+    ) {
+        Txt("待命中", size = 15, bold = true, color = Tokens.greyed, maxLines = 1)
+        Txt("听到症状后在这里出现", size = 12, color = Tokens.greyed, maxLines = 1)
     }
 }
 

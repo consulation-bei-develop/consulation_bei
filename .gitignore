@@ -15,6 +15,7 @@ harmony/entry/libs/
 *.onnx
 harmony/entry/src/main/resources/rawfile/
 dist/
+tools/perf-out/
 # 设计手册在单独的私有仓库（docs/ 自身是另一个 git 仓库）
 docs/
 *.apk

@@ -148,6 +148,72 @@ size_t utf8_length(const std::string& s) {
 }
 bool is_cjk(char32_t c) { return (c >= 0x4e00 && c <= 0x9fff) || (c >= 0x3400 && c <= 0x4dbf); }
 
+bool asrWindowShouldClose(int lengthMs, float recentRms, float peakRms) {
+  if (lengthMs >= 2250) return true;
+  return lengthMs >= 2250 - 224 && peakRms > 0.02f && recentRms < peakRms * 0.35f && recentRms < 0.03f;
+}
+
+std::vector<std::string> literalKeywords(const std::string& text) {
+  std::vector<std::string> out;
+  if (text.find("听不清") != std::string::npos || text.find("？") != std::string::npos || text.find('?') != std::string::npos) return out;
+  static const char* terms[] = {"呼吸困难", "意识不清", "胸口痛", "胸痛", "胸闷", "头痛", "头昏", "头晕", "腹痛", "腹泻", "发热",
+                                "发烧", "咳嗽", "咳痰", "气促", "气短", "心悸", "心慌", "恶心", "呕吐", "乏力", "晕厥", "出血",
+                                "水肿", "皮疹", "抽搐", "高血压", "糖尿病", "冠心病", "过敏", "出汗"};
+  auto add = [&](const std::string& s) {
+    if (s.empty()) return;
+    for (auto& e : out) if (e == s || e.find(s) != std::string::npos) return;
+    for (auto it = out.begin(); it != out.end();) {
+      if (s.find(*it) != std::string::npos) it = out.erase(it);
+      else ++it;
+    }
+    out.push_back(s);
+  };
+  for (const char* t : terms) if (text.find(t) != std::string::npos) add(t);
+  std::u32string u = utf8_to_u32(text);
+  const std::u32string units[] = {U"小时", U"分钟", U"天", U"周"};
+  auto isNum = [](char32_t c) {
+    return (c >= U'0' && c <= U'9') || std::u32string(U"零一二两三四五六七八九十半个").find(c) != std::u32string::npos;
+  };
+  for (auto& unit : units) {
+    size_t pos = 0;
+    while ((pos = u.find(unit, pos)) != std::u32string::npos) {
+      size_t i = pos;
+      while (i > 0 && isNum(u[i - 1]) && pos - i < 6) i--;
+      if (i < pos) add(u32_to_utf8(u.substr(i, pos - i + unit.size())));
+      pos += unit.size();
+    }
+  }
+  for (size_t i = 0; i < u.size();) {
+    if (!((u[i] >= U'A' && u[i] <= U'Z') || (u[i] >= U'a' && u[i] <= U'z'))) { i++; continue; }
+    size_t j = i;
+    bool digit = false, upper = false;
+    while (j < u.size() && ((u[j] >= U'A' && u[j] <= U'Z') || (u[j] >= U'a' && u[j] <= U'z') || (u[j] >= U'0' && u[j] <= U'9'))) {
+      if (u[j] >= U'0' && u[j] <= U'9') digit = true;
+      if (u[j] >= U'A' && u[j] <= U'Z') upper = true;
+      j++;
+    }
+    size_t n = j - i;
+    if (digit || (upper && n >= 2 && n <= 8)) add(u32_to_utf8(u.substr(i, n)));
+    i = j;
+  }
+  return out;
+}
+
+void debug_log(const char* location, const char* message, const json& data, const char* hypothesisId) {
+  // #region agent log
+  json line = {{"sessionId", "d5aa6a"}, {"timestamp", now_ms()}, {"location", location}, {"message", message},
+               {"data", data}, {"hypothesisId", hypothesisId}, {"runId", "post-fix"}};
+  std::string s = line.dump() + "\n";
+  const char* paths[] = {"h:\\.cursor\\debug-d5aa6a.log", "/data/data/com.consulationbei.app/files/debug-d5aa6a.log"};
+  for (const char* p : paths) {
+    FILE* f = std::fopen(p, "ab");
+    if (!f) continue;
+    std::fwrite(s.data(), 1, s.size(), f);
+    std::fclose(f);
+  }
+  // #endregion
+}
+
 // ---------------- 去标识化 ----------------
 static bool is_digit(char32_t c) { return c >= U'0' && c <= U'9'; }
 static bool starts_with_at(const std::u32string& s, size_t i, const std::u32string& w) {

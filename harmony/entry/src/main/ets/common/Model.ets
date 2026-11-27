@@ -4,6 +4,7 @@ export interface Highlight { quote: string; bubbleId: string; green: number; ora
 export interface Utterance {
   id: string; kind: string; text: string; label?: string; labelSource?: string; labelGrey?: boolean;
   speaker?: number; low: boolean; revised: boolean; start: number; end: number; highlights?: Highlight[]; uid?: string; part?: boolean;
+  review?: string;
 }
 
 export interface ConflictRef { id: string; conflictId: string; level: number; reason: string }
@@ -29,7 +30,7 @@ export interface LinkRef { id: string; seq: number; startedAt: number; brief: Br
 export interface Doc { title: string; text: string; source: string }
 export interface Instruction { text: string; status: string; reply?: string }
 
-export interface Mode { aiEnabled: boolean; degraded: boolean; active: boolean; state: string; agent: boolean; configured: boolean }
+export interface Mode { aiEnabled: boolean; degraded: boolean; active: boolean; state: string; agent: boolean; configured: boolean; hasKey?: boolean }
 export interface Recording { on: boolean; since: number; needsNotice: boolean; healthy?: boolean; gaps?: object[] }
 export interface Asr { ready: boolean; error: string; gaps?: object[] }
 export interface Encounter { id: string; seq: number; title?: string; startedAt: number; links: LinkRef[] }
@@ -51,6 +52,7 @@ export interface CoreEvent { type: string; data?: Snap; text?: string }
 export interface CallResult {
   ok: boolean; error?: string; data?: object; items?: object[]; path?: string; html?: string; text?: string;
   fileBase?: string; engineUrl?: string; pinned?: PinnedSource[]; issues?: Issue[]; score?: number; versions?: object[];
+  needCapture?: boolean; // UI-83
 }
 export interface PinnedSource { tier: number; name: string; url: string }
 export interface Issue { key: string; issue: string }

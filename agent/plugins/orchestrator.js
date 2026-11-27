@@ -22,6 +22,7 @@ function apply(ctx) {
     summarizedUpTo: 0,
     compressing: false,
     busy: {},
+    unseen: [],
   };
 
   function setBusy(k, v) {
@@ -36,6 +37,7 @@ function apply(ctx) {
       st.encounterId = c.encounterId;
       st.summary = '';
       st.summarizedUpTo = 0;
+      st.unseen = [];
     }
     return c;
   }
@@ -72,11 +74,12 @@ function apply(ctx) {
 
   // ---------------- 关键词 + 评级 + 冲突（合并为一次调用，AG-15）
   function scheduleAnalyze(ms) {
-    if (st.timer) ctx.clearTimeout(st.timer);
+    if (st.analyzing) { st.rerun = true; return; }
+    if (st.timer) return; // 连续说话不再把已排定的分析无限后推
     st.timer = ctx.setTimeout(() => {
       st.timer = null;
       analyze();
-    }, ms);
+    }, Math.min(ms, 800));
   }
 
   async function analyze() {
@@ -91,10 +94,16 @@ function apply(ctx) {
       const c = context();
       const { summary, lines } = linesFor(c);
       if (!lines.length) return;
+      const fresh = st.unseen.splice(0, st.unseen.length);
+      const ids = [];
+      const seen = {};
+      for (const id of fresh.concat(lines.slice(-6).map((l) => l.id))) {
+        if (id && !seen[id]) { seen[id] = true; ids.push(id); }
+      }
       const input = {
         earlierSummary: summary,
         lines,
-        newLineIds: lines.slice(-6).map((l) => l.id),
+        newLineIds: ids.slice(-12),
         bubbles: keyBubbles(c),
         rejectedTexts: (c.bubbles || []).filter((b) => b.status === 'rejected').map((b) => b.text),
         openConflicts: (c.conflicts || []).filter((x) => x.status === 'open'),
@@ -171,7 +180,8 @@ function apply(ctx) {
     }
   }
 
-  ctx.on('utterance', () => {
+  ctx.on('utterance', (ev) => {
+    if (ev && ev.id) st.unseen.push(ev.id);
     scheduleAnalyze(600);
     if (++st.sinceIdentity >= 3) identity();
     if (++st.sinceSplit >= 4) splitCheck();
@@ -179,13 +189,32 @@ function apply(ctx) {
     if (st.splitTimer) ctx.clearTimeout(st.splitTimer);
     st.splitTimer = ctx.setTimeout(() => splitCheck(), 20000);
   });
+  ctx.on('transcript.revised', (ev) => {
+    if (ev && ev.id) st.unseen.push(ev.id);
+    scheduleAnalyze(200);
+  });
   ctx.on('bubble', () => scheduleAnalyze(150)); // CG-35：点选/拒绝/已问即刷新
   ctx.on('regrade', () => {
     scheduleAnalyze(100);
     identity(); // 切回 AI 赋能模式或换病患后先判断一次身份
   });
   ctx.on('ocrText', () => scheduleAnalyze(100));
-  ctx.on('diarized', () => identity()); // 声纹分离刚更新：按内容复核一遍（DA-31）
+  // DA-38、DA-39：声纹只提供时间线。分句由这一事件交给大模型；分析要等句子入库之后。
+  ctx.on('segment', (ev) =>
+    task(
+      'segment',
+      async () => {
+        const c = context();
+        const result = await skills.run('segment', { draftId: ev.draftId, text: ev.text, voice: ev.voice || [] });
+        if (c.encounterId === st.encounterId)
+          host.call('propose.segment', { encounterId: c.encounterId, draftId: ev.draftId, result: result || { sentences: [] } });
+      },
+      () => {
+        const c = context();
+        host.call('propose.segment', { encounterId: c.encounterId, draftId: ev.draftId, result: { sentences: [] } });
+      }
+    )
+  );
   ctx.on('reset', () => {
     st.summary = '';
     st.summarizedUpTo = 0;
@@ -234,21 +263,70 @@ function apply(ctx) {
     })
   );
 
+  // AG-50：一条指令调用本地计算工具。算数只在主干里做，结果带出处，作为 AI 建议写进辅助检查
+  function calculatorsBrief() {
+    const r = host.call('calc.list', {});
+    return (r.items || []).map((c) => ({
+      id: c.id,
+      name: c.name,
+      fields: (c.fields || []).map((f) => ({ key: f.key, label: f.label, type: f.type, options: (f.options || []).map((o) => ({ label: o.label, value: o.value })) })),
+    }));
+  }
+  function runTools(result) {
+    const tools = Array.isArray(result.tools) ? result.tools.slice(0, 6) : [];
+    if (!tools.length) return;
+    const lines = [];
+    const called = [];
+    for (const t of tools) {
+      if (t && t.name === 'calc' && t.id) {
+        if (Array.isArray(t.missing) && t.missing.length) {
+          lines.push(`${t.id.toUpperCase()} 待补：${t.missing.join('、')}`);
+          continue;
+        }
+        const r = host.call('calc.compute', { id: t.id, inputs: t.inputs || {} });
+        if (r && r.ok) {
+          called.push(r.text.split(' ')[0] + ' 评分');
+          lines.push(`${r.text}${r.source ? `（${r.source}）` : ''}${t.basis ? `；依据：${t.basis}` : ''}`);
+        }
+      } else if (t && t.name === 'ref' && t.item) {
+        const r = host.call('ref.lookup', { item: String(t.item), value: Number(t.value) || 0, sex: t.sex || '', age: Number(t.age) || 0 });
+        if (r && r.ok) {
+          called.push('参考区间');
+          lines.push(r.text);
+        }
+      }
+    }
+    if (!lines.length) return;
+    lines.push('算数由本地计算器完成');
+    result.type = 'instruction';
+    result.toolLines = lines;
+    const head = called.length ? `调用：${[...new Set(called)].join(' · ')} ✓。` : '';
+    result.reply = `${head}${result.reply || '结果已写成辅助检查的建议，请审核'}`;
+  }
+
   ctx.on('instruction', (ev) =>
     task(
       'instruction',
       async () => {
         const c = context();
+        const oneWord = (text) => {
+          const t = String(text || '').trim();
+          if (!t || [...t].length > 6) return false;
+          return !/[\s\d，。！？、；：,.!?;:/]/.test(t);
+        };
         const result = await skills.run('instruction', {
           text: ev.text,
           forcedInstruction: !!ev.forced,
+          singleWord: typeof ev.singleWord === 'boolean' ? ev.singleWord : oneWord(ev.text),
           focusSection: ev.focusSection,
           emr: c.emr,
           lockedSections: Object.keys(c.emr || {}).filter((k) => c.emr[k].locked),
           bubbles: keyBubbles(c),
           lines: linesFor(c).lines.slice(-KEEP_RECENT),
+          calculators: calculatorsBrief(),
         });
         if (ev.forced && result.type === 'keyword') result.type = 'instruction';
+        runTools(result);
         host.call('propose.instruction', { encounterId: c.encounterId, text: ev.text, result });
       },
       (e) => host.call('propose.failed', { encounterId: st.encounterId, kind: 'instruction', error: `AI 暂不可用：${e.message}` })

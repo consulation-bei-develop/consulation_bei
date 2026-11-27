@@ -87,7 +87,63 @@ static std::string fmt(double v) {
   return b;
 }
 
+// 评分的原始文献（AG-50：结果带出处）
+static std::string sourceOf(const std::string& id) {
+  if (id == "gcs") return "Teasdale 1974";
+  if (id == "qsofa") return "Seymour 2016";
+  if (id == "curb65") return "Lim 2003";
+  if (id == "heart") return "Six 2008";
+  if (id == "wellspe") return "Wells 2000";
+  if (id == "news2") return "RCP 2017";
+  if (id == "nihss") return "Brott 1989";
+  return "";
+}
+
+// CG-51：内置参考区间。数值须按标准原文逐条核对后才算定稿（OQ-49），所以 verified 先为 false
+struct RefItem { const char* key; std::vector<const char*> names; const char* unit; double lo, hi, loF, hiF; const char* source; };
+static const std::vector<RefItem>& refTable() {
+  static const std::vector<RefItem> t = {
+      {"K", {"血钾", "钾", "K", "k"}, "mmol/L", 3.5, 5.3, 3.5, 5.3, "WS/T 404.3"},
+      {"Na", {"血钠", "钠", "Na", "na"}, "mmol/L", 137, 147, 137, 147, "WS/T 404.3"},
+      {"Cl", {"血氯", "氯", "Cl", "cl"}, "mmol/L", 99, 110, 99, 110, "WS/T 404.3"},
+      {"WBC", {"白细胞", "WBC", "wbc"}, "×10^9/L", 3.5, 9.5, 3.5, 9.5, "WS/T 405"},
+      {"Hb", {"血红蛋白", "Hb", "hb", "HGB"}, "g/L", 130, 175, 115, 150, "WS/T 405"},
+      {"PLT", {"血小板", "PLT", "plt"}, "×10^9/L", 125, 350, 125, 350, "WS/T 405"},
+  };
+  return t;
+}
+
+static std::string num(double v) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%g", v);
+  return b;
+}
+
+json refLookup(const std::string& item, double value, const std::string& sex, int age) {
+  (void)age;  // 儿童区间（WS/T 779、780）待 OQ-49 定下后再加
+  for (auto& r : refTable()) {
+    bool hit = false;
+    for (auto* n : r.names) if (item == n) hit = true;
+    if (!hit) continue;
+    bool female = sex == "女" || sex == "F" || sex == "f";
+    double lo = female ? r.loF : r.lo, hi = female ? r.hiF : r.hi;
+    std::string flag = value < lo ? "偏低" : value > hi ? "偏高" : "在参考区间内";
+    std::string name = r.names[0];
+    std::string text = name + " " + num(value) + " " + r.unit + " " + flag + " · 参考区间 " + num(lo) + "–" + num(hi) + "（" + r.source + "）";
+    return {{"ok", true}, {"item", r.key}, {"value", value}, {"unit", r.unit}, {"low", lo}, {"high", hi}, {"flag", flag},
+            {"source", r.source}, {"verified", false}, {"text", text}};
+  }
+  return {{"ok", false}, {"error", "没有这个指标的参考区间：" + item}};
+}
+
+static json computeRaw(const std::string& id, const json& in);
 json compute(const std::string& id, const json& in) {
+  json r = computeRaw(id, in);
+  if (r.value("ok", false) && !sourceOf(id).empty()) r["source"] = sourceOf(id);
+  return r;
+}
+
+static json computeRaw(const std::string& id, const json& in) {
   if (id == "gcs") {
     int e = iv(in, "e"), v = iv(in, "v"), m = iv(in, "m"), s = e + v + m;
     std::string lv = s <= 8 ? "重度" : s <= 12 ? "中度" : "轻度";

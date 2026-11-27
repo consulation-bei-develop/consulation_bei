@@ -14,6 +14,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import com.consulationbei.app.core.Core
+import com.consulationbei.app.debug.DebugBus
 import com.consulationbei.app.platform.Archive
 import com.consulationbei.app.platform.Images
 import com.consulationbei.app.platform.Inbox
@@ -27,6 +28,7 @@ class BeiApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Core.init(this)
+        DebugBus.install(this)
         thread { Models.loadIfPresent(this) }
     }
 }

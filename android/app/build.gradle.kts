@@ -15,8 +15,8 @@ android {
         applicationId = "com.consulationbei.app"
         minSdk = 26 // AR-6、RQ-44：Android 8.0 起
         targetSdk = 36
-        versionCode = 5 // 覆盖安装必须递增（AR-66）
-        versionName = "0.3.2"
+        versionCode = 13 // 覆盖安装必须递增（AR-66）
+        versionName = "0.3.10"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         if (!skipNative) {
             externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_shared") } }

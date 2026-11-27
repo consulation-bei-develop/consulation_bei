@@ -2,6 +2,7 @@
 #pragma once
 #include <atomic>
 #include <functional>
+#include <map>
 #include <thread>
 #include <mutex>
 #include <string>
@@ -9,6 +10,7 @@
 
 #include "agent_host.hpp"
 #include "asr.hpp"
+#include "audio_front.hpp"
 #include "diarize.hpp"
 #include "emr.hpp"
 #include "evidence.hpp"
@@ -64,7 +66,28 @@ class Engine {
   void toast(const std::string& text, const json& action = nullptr);
   void toAgent(const json& ev);
   void onFinal(const std::string& text, int64_t start, int64_t end, int speaker, double conf);
-  void addUtterance(const std::string& text, int64_t start, int64_t end, int speaker, double conf, const std::string& kind);
+  std::string addUtterance(const std::string& text, int64_t start, int64_t end, int speaker, double conf, const std::string& kind, bool publish = true, bool cloud = true);
+  struct SpanState {
+    std::string uid, enc, stage;
+    int64_t pcmStart = 0, pcmEnd = 0;
+    int version = 1;
+    bool reviewArmed = false;
+    bool told = false;
+  };
+  void seedLiteral(const std::string& uid, const std::string& text);
+  void requestSpanStt(const SpanState& sp, const std::string& target, int64_t deadline);
+  void applySpanText(const std::string& uid, const std::string& text, const std::string& stage, int64_t deadline);
+  void markSpanTimeouts(int64_t now);
+  struct PendingSpan {
+    std::string id, text;
+    int64_t start = 0, end = 0, settleAt = 0;
+    double conf = 1;
+    bool needDiar = false, needCloud = false, sent = false;
+  };
+  void trySendSegment(const std::string& id);
+  void cloudPending(const std::string& id);
+  void commitSpan(const std::string& id, const json& result);
+  json voiceFor(int64_t start, int64_t end) const;
   bool acceptBubble(const std::string& id, std::string* err);
   json applyAnalyze(const json& r);
   json applySplit(size_t idx, const std::string& targetEncId, bool automatic);
@@ -92,6 +115,13 @@ class Engine {
   json utts_ = json::array();  // 当前病患的话语（含图片、标记条目）
   std::string partial_;
   bool recording_ = false;
+  // UI-83：长按语音输入。按住期间的音频单独识别，时间段记下来，转录里跳过
+  bool voiceOn_ = false;
+  int64_t voiceFrom_ = 0;
+  std::vector<int16_t> voiceBuf_;
+  std::vector<std::pair<int64_t, int64_t>> voiceSpans_;
+  std::thread voiceTh_;
+  bool inVoiceSpan(int64_t start, int64_t end) const;
   int64_t recordingSince_ = 0, audioClock_ = 0, lastChunkWall_ = 0;
   json splitSuggestion_, lastSplit_;
   json busy_ = json::object();
@@ -114,12 +144,19 @@ class Engine {
   void applyDiar(const std::vector<DiarSeg>& segs, int64_t from, int64_t to);
   int clusterOfLocal(int local);
   Diarizer diar_;
+  std::vector<PendingSpan> pending_;  // DA-38：分句完成前的暂存
+  std::vector<SpanState> spans_;      // DA-42：已入库句子的首遍/复核状态
   std::thread diarTh_;
   std::atomic<bool> diarForce_{false}, diarBusy_{false};
   int64_t lastDiarRun_ = 0, lastDiarMs_ = 0;
   size_t lastDiarCount_ = 0;
   int diarRuns_ = 0;
   void cloudTranscribe(const json& u);  // DA-34
+  void prepareAsrAudio(std::vector<int16_t>& pcm, int rate);  // DA-35：只处理识别用的副本
+  void noteCmd(const std::string& method, int ms);
+  AudioFront front_;
+  std::mutex perfMu_;
+  std::map<std::string, std::vector<int>> cmdMs_;
 };
 
 }  // namespace bei

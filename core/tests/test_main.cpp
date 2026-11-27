@@ -1,5 +1,7 @@
 // 主干单元测试（电脑端）：不依赖手机、麦克风、识别模型和真实 AI 服务
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -9,6 +11,7 @@
 #include <thread>
 
 #include "bei_core.h"
+#include "audio_front.hpp"
 #include "calc.hpp"
 #include "emr.hpp"
 #include "diarize.hpp"
@@ -37,9 +40,12 @@ struct FakeLeg {
   std::vector<std::string> archive;
   int sttCalls = 0;
   bool sttFail = false;
+  bool holdStt = false;
+  std::vector<int64_t> heldStt;
   json lastStt;
   int alarms = 0;
   bool fail = false;
+  bool sawSingleWord = false;
 };
 
 static void on_event(void* u, const char* ev) {
@@ -63,11 +69,12 @@ static void on_http(void* u, int64_t id, const char* req) {
       std::lock_guard<std::mutex> g(L->mu);
       L->sttCalls++;
       L->lastStt = r;
+      if (L->holdStt) { L->heldStt.push_back(id); return; }
     }
     bei_core* c = L->core;
     std::thread([c, id, ok] {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      bei_core_http_done(c, id, ok ? 200 : 503, ok ? "{\"text\":\"云端转写的这一句\"}" : "busy");
+      bei_core_http_done(c, id, ok ? 200 : 503, ok ? "{\"text\":\"请评估 troponin 水平并复查 ECG\"}" : "busy");
     }).detach();
     return;
   }
@@ -83,6 +90,7 @@ static void on_http(void* u, int64_t id, const char* req) {
     std::lock_guard<std::mutex> g(L->mu);
     L->httpCalls++;
     L->lastBody = r["body"];
+    if (L->lastBody.find("singleWord") != std::string::npos) L->sawSingleWord = true;
   }
   json resp = {{"choices", {{{"message", {{"role", "assistant"}, {"content", out.dump()}}}}}}};
   bei_core* c = L->core;
@@ -135,6 +143,57 @@ int main(int argc, char** argv) {
   CHECK(bei::contains_pii("座机 0731-88886666"));
   CHECK(!bei::contains_pii("常用写法：否认高血压、糖尿病史"));
   CHECK(bei::utf8_length("胸痛2小时") == 5);
+  {  // DA-35：高通去掉直流，样本数不变，限幅后不会超过满幅
+    bei::AudioFront f;
+    f.configure("off", false);
+    std::vector<int16_t> dc(1600, 8000);
+    f.process(dc.data(), dc.size(), 16000);
+    CHECK(dc.size() == 1600);
+    int mx = 0;
+    for (size_t i = 800; i < dc.size(); i++) mx = std::max(mx, std::abs((int)dc[i]));
+    CHECK(mx < 800);
+    bei::AudioFront g;
+    g.configure("weak", true);
+    std::vector<int16_t> sine(3200);
+    for (size_t i = 0; i < sine.size(); i++) sine[i] = (int16_t)(std::sin(2 * 3.14159265 * 1000.0 * (double)i / 16000.0) * 30000);
+    g.process(sine.data(), sine.size(), 16000);
+    CHECK(sine.size() == 3200);
+    int peak = 0;
+    for (auto s : sine) peak = std::max(peak, std::abs((int)s));
+    CHECK(peak > 1000);
+    CHECK(peak <= 32767);
+    bei::AudioFront whole, chunks;
+    std::vector<int16_t> pulse(3200, 0);
+    pulse[1100] = 10000;
+    auto pieces = pulse;
+    whole.process(pulse.data(), pulse.size(), 16000);
+    chunks.process(pieces.data(), 137, 16000);
+    chunks.process(pieces.data() + 137, pieces.size() - 137, 16000);
+    CHECK(pulse == pieces);  // 采集块边界不改变传给识别的音频
+    bei::AudioFront q;
+    q.configure("off", true);
+    std::vector<int16_t> quiet(16000);
+    for (size_t i = 0; i < quiet.size(); i++) quiet[i] = (int16_t)(std::sin(2 * 3.14159265 * 1000.0 * (double)i / 16000.0) * 250);
+    q.process(quiet.data(), quiet.size(), 16000);
+    int late = 0;
+    for (size_t i = 8000; i < quiet.size(); i++) late = std::max(late, std::abs((int)quiet[i]));
+    CHECK(late > 2000);
+  }
+  CHECK(!bei::asrWindowShouldClose(1000, 0.2f, 0.2f));
+  CHECK(bei::asrWindowShouldClose(2250, 0.2f, 0.2f));
+  CHECK(bei::asrWindowShouldClose(2100, 0.01f, 0.2f));
+  {
+    auto keys = bei::literalKeywords("我胸口痛了两个小时，建议做CT");
+    bool chest = false, dur = false, ct = false;
+    for (auto& k : keys) {
+      if (k == "胸口痛") chest = true;
+      if (k == "两个小时") dur = true;
+      if (k == "CT") ct = true;
+    }
+    CHECK(chest && dur && ct);
+    CHECK(bei::literalKeywords("你哪里不舒服？").empty());
+    CHECK(bei::literalKeywords("有点听不清").empty());
+  }
   {  // RFC 4231 测试 2、RFC 8439 2.4.2
     std::string jefe = "Jefe";
     auto h = bei::hmac_sha256(std::vector<uint8_t>(jefe.begin(), jefe.end()), "what do ya want for nothing?");
@@ -206,12 +265,25 @@ int main(int argc, char** argv) {
   CHECK(s["mode"]["state"] == "basic");
   {  // AG-48：默认按 DeepSeek 填好，只差密钥；视觉桥默认用 deepseek-flash
     json a = call(c, "settings.get")["data"]["api"];
-    CHECK(a["baseUrl"] == "https://api.deepseek.com" && a["model"] == "deepseek-v4-pro" && a["fastModel"] == "deepseek-flash");
+    CHECK(a["baseUrl"] == "https://roots-mainly-laden-trusted.trycloudflare.com/v1" && a["hasKey"] == true);
+    CHECK(a["model"] == "deepseek-v4-pro" && a["fastModel"] == "deepseek-flash");
     CHECK(a["vision"]["routes"].size() == 1 && a["vision"]["routes"][0]["model"] == "deepseek-flash");
-    CHECK(a["stt"]["baseUrl"] == "https://api.siliconflow.cn/v1" && a["stt"]["model"] == "FunAudioLLM/SenseVoiceSmall");  // DA-34
+    CHECK(a["vision"]["routes"][0]["baseUrl"] == "https://roots-mainly-laden-trusted.trycloudflare.com/v1");
+    CHECK(a["stt"]["baseUrl"] == "https://roots-mainly-laden-trusted.trycloudflare.com/v1" && a["stt"]["model"] == "local-whisper");  // 内测中转
     for (auto& sec : s["emr"]["sections"]) if (sec["key"] == "presentIllness") CHECK(sec["lines"] == 8);  // UI-76
   }
   CHECK(s["encounter"]["seq"] == 1);
+  {  // CG-51、AG-50：参考区间带标准编号，评分带出处；UI-83：基础模式长按语音不可用
+    json k = call(c, "ref.lookup", {{"item", "血钾"}, {"value", 3.2}});
+    CHECK(k["ok"] == true && k["flag"] == "偏低" && k["source"] == "WS/T 404.3" && k["verified"] == false);
+    CHECK(call(c, "ref.lookup", {{"item", "Hb"}, {"value", 120}, {"sex", "女"}})["flag"] == "在参考区间内");
+    CHECK(call(c, "ref.lookup", {{"item", "不存在的指标"}, {"value", 1}})["ok"] == false);
+    json h = call(c, "calc.compute", {{"id", "heart"}, {"inputs", {{"h", 2}, {"e", 2}, {"a", 2}, {"r", 1}, {"t", 1}}}});
+    CHECK(h["score"] == 8 && h["level"] == "高危" && h["source"] == "Six 2008");
+    json v = call(c, "voice.begin");
+    CHECK(v["ok"] == false && v["as"] == "ai_off");
+    CHECK(call(c, "voice.end")["as"] == "idle");
+  }
 
   // 录音 + 哈希链（RE-4、RE-10）
   CHECK(call(c, "recording.set", {{"on", true}})["ok"]);
@@ -241,18 +313,24 @@ int main(int argc, char** argv) {
     call(c, "recording.set", {{"on", false}});
   }
 
-  // 基础模式：转录照常，底栏输入 = 手动关键词并直接加入病历（UI-24、OQ-27）
+  // 基础模式：转录照常；底栏不能输入，不产生气泡、不改病历、不弹提示（UI-82）
   std::string u1 = call(c, "debug.inject", {{"text", "我胸口痛了两个钟头"}, {"speaker", 2}})["id"];
   call(c, "debug.inject", {{"text", "有没有出汗"}, {"speaker", 1}});
-  CHECK(call(c, "input.submit", {{"text", "胸痛2小时"}})["as"] == "keyword");
+  size_t toasts = 0;
+  { std::lock_guard<std::mutex> g(leg.mu); toasts = leg.toasts.size(); }
+  json blocked = call(c, "input.submit", {{"text", "胸痛2小时"}});
+  CHECK(blocked["ok"] == false);
+  CHECK(blocked["as"] == "ai_off");
   s = snap(c);
   CHECK(s["utterances"].size() == 2);
   CHECK(s["utterances"][0]["label"] == "");  // DA-29：基础模式只转录不分角色
-  CHECK(s["bubbles"].size() == 1 && s["bubbles"][0]["status"] == "accepted");
+  CHECK(s["bubbles"].size() == 0);
   bool inEmr = false;
-  for (auto& sec : s["emr"]["sections"]) if (sec["key"] == "presentIllness" && sec["text"] == "胸痛2小时") inEmr = true;
-  CHECK(inEmr);
-  CHECK(call(c, "input.submit", {{"text", "/写简洁些"}})["ok"] == false);  // 基础模式不执行 AI 指令
+  for (auto& sec : s["emr"]["sections"])
+    if (sec["key"] == "presentIllness" && sec["text"].get<std::string>().find("胸痛") != std::string::npos) inEmr = true;
+  CHECK(!inEmr);
+  { std::lock_guard<std::mutex> g(leg.mu); CHECK(leg.toasts.size() == toasts); }
+  CHECK(call(c, "input.submit", {{"text", "/写简洁些"}})["as"] == "ai_off");  // 基础模式不执行 AI 指令
 
   // AI 赋能模式：必须确认警告（UI-48）
   CHECK(call(c, "mode.setAi", {{"on", true}})["ok"] == false);
@@ -287,13 +365,14 @@ int main(int argc, char** argv) {
   } else {
     // 未配置服务地址时出网关口拒绝
     call(c, "settings.set", {{"patch", {{"api", {{"baseUrl", "https://llm.example.test/v1"}, {"apiKey", "sk-test"}, {"model", "m-main"}, {"fastModel", "m-fast"}}}}}});
+    CHECK(call(c, "settings.get")["data"]["api"]["baseUrl"] == "https://llm.example.test/v1");  // 地址和密钥都填了，覆盖随包内测
     CHECK(call(c, "mode.setAi", {{"on", true}, {"acknowledged", true}, {"noticeTarget", "本人"}})["ok"]);
     CHECK(waitFor([&] { return snap(c)["mode"]["agent"] == true; }));
     s = snap(c);
     CHECK(s["mode"]["state"] == "ai");
     // 新句子触发分析
     call(c, "debug.inject", {{"text", "出了好多汗，左肩也痛"}, {"speaker", 2}});
-    CHECK(waitFor([&] { return snap(c)["bubbles"].size() >= 5; }));
+    CHECK(waitFor([&] { return snap(c)["bubbles"].size() >= 4; }));
     s = snap(c);
     int kw = 0;
     std::string chest, noPain;
@@ -332,6 +411,7 @@ int main(int argc, char** argv) {
     s = snap(c);
     for (auto& b : s["bubbles"]) if (b["id"] == noPain) CHECK(b["orange"] == 0);
     // 病历工作台：医生改过的段落 AI 不覆盖，改放 aiPending（EM-26 第 3 条）
+    call(c, "emr.setSection", {{"key", "presentIllness"}, {"text", "胸痛2小时"}});
     call(c, "emr.open");
     if (getenv("BEI_DEBUG")) { std::this_thread::sleep_for(std::chrono::milliseconds(800)); json t = call(c, "agent.stats"); std::printf("after emr.open: %s\n", t["traces"].dump().substr(0, 4000).c_str()); }
     CHECK(waitFor([&] {
@@ -341,9 +421,15 @@ int main(int argc, char** argv) {
     s = snap(c);
     for (auto& sec : s["emr"]["sections"])
       if (sec["key"] == "presentIllness") { CHECK(sec.contains("aiPending")); CHECK(sec["text"] != "AI 想覆盖医生写的段落"); }
-    // 底栏指令
+    // 底栏指令；单个词带 singleWord，并落成已接受气泡（UI-82）
     call(c, "input.submit", {{"text", "/处理意见补上监测"}});
     CHECK(waitFor([&] { json S_ = snap(c); for (auto& sec : S_["emr"]["sections"]) if (sec["key"] == "plan" && (sec.contains("aiPending") || sec["text"] == "监测生命体征")) return true; return false; }));
+    leg.canned["instruction"] = {{"type", "keyword"}, {"text", "胸痛"}, {"section", "presentIllness"}};
+    { std::lock_guard<std::mutex> g(leg.mu); leg.sawSingleWord = false; }
+    CHECK(call(c, "input.submit", {{"text", "胸痛"}})["singleWord"] == true);
+    CHECK(waitFor([&] { std::lock_guard<std::mutex> g(leg.mu); return leg.sawSingleWord; }));
+    CHECK(waitFor([&] { json S_ = snap(c); for (auto& b : S_["bubbles"]) if (b["text"] == "胸痛" && b["status"] == "accepted") return true; return false; }));
+    CHECK(call(c, "input.submit", {{"text", "现病史写得再短一点"}})["singleWord"] == false);
     // 出网文字已去标识化（AG-10）；界面称呼改成“姓氏+某”（UI-77）
     call(c, "debug.inject", {{"text", "我叫李四，电话13900001111"}, {"speaker", 2}});
     s = snap(c);
@@ -403,7 +489,7 @@ int main(int argc, char** argv) {
       std::vector<int16_t> tone(16000 * 3, 300);
       bei_core_feed_audio(c, tone.data(), (int32_t)tone.size(), 16000);
       std::string su = call(c, "debug.inject", {{"text", "本地转写的这一句"}, {"speaker", 2}})["id"];
-      CHECK(waitFor([&] { json S_ = snap(c); for (auto& u : S_["utterances"]) if (u["uid"] == su && u["text"] == "云端转写的这一句" && u["src"] == "cloud") return true; return false; }));
+      CHECK(waitFor([&] { json S_ = snap(c); for (auto& u : S_["utterances"]) if (u["uid"] == su && u["text"] == "请评估 troponin 水平并复查 ECG" && u["src"] == "cloud") return true; return false; }));
       { std::lock_guard<std::mutex> g(leg.mu); CHECK(leg.lastStt["url"] == "https://api.siliconflow.cn/v1/audio/transcriptions");
         CHECK(leg.lastStt["headers"]["Authorization"] == "Bearer sf-test"); }
       leg.sttFail = true;
@@ -427,6 +513,17 @@ int main(int argc, char** argv) {
     leg.fail = false;
     call(c, "mode.retry");
     CHECK(snap(c)["mode"]["state"] == "ai");
+    CHECK(call(c, "debug.pass", {{"pass", 1}, {"text", "我胸口痛了两个小时"}})["stage"] == "draft");
+    json earlySnap = snap(c);
+    bool early = false;
+    for (auto& b : earlySnap["bubbles"]) if (b.value("text", "") == "胸口痛") early = true;
+    CHECK(!early);
+    CHECK(call(c, "debug.pass", {{"pass", 2}, {"text", "我胸口痛了两个小时，有高血压"}})["stage"] == "review");
+    json lateSnap = snap(c);
+    bool late = false;
+    for (auto& b : lateSnap["bubbles"]) if (b.value("text", "") == "胸口痛" && b.value("status", "") == "pending") late = true;
+    CHECK(late);
+    CHECK(call(c, "debug.feedback")["ok"] == true);
   }
 
   // 输出到电脑：只能输出已审核段落（EM-9），复制页（CB-20）
@@ -505,6 +602,37 @@ int main(int argc, char** argv) {
       json us = snap(c)["utterances"];
       std::printf("asr %.1f s audio -> %lld ms, %zu utterances\n", n / 16000.0, (long long)(bei::now_ms() - t0), us.size());
       for (auto& u : us) std::printf("  [%s] %s\n", u["label"].get<std::string>().c_str(), u["text"].get<std::string>().c_str());
+
+      call(c, "encounter.new", {{"save", true}});
+      call(c, "mode.setAi", {{"on", true}, {"acknowledged", true}});
+      call(c, "settings.set", {{"patch", {{"api", {{"stt", {{"apiKey", "sf-test"}}}}}}}});
+      auto feedSample = [&] {
+        call(c, "recording.set", {{"on", true}});
+        for (size_t i = 0; i < n; i += 1600) bei_core_feed_audio(c, pcm + i, (int32_t)std::min<size_t>(1600, n - i), 16000);
+        call(c, "recording.set", {{"on", false}});
+      };
+      auto committed = [&](const std::string& expected) {
+        auto rows = snap(c)["utterances"];
+        for (const auto& row : rows) {
+          if (row.value("uid", "").rfind("u", 0) != 0) continue;
+          if (expected.empty() || row.value("text", "") == expected) return true;
+        }
+        return false;
+      };
+      const std::string mixedText = "请评估 troponin 水平并复查 ECG";
+      feedSample();
+      CHECK(waitFor([&] { return committed(mixedText); }, 6000));
+
+      call(c, "encounter.new", {{"save", true}});
+      { std::lock_guard<std::mutex> g(leg.mu); leg.holdStt = true; }
+      feedSample();
+      CHECK(waitFor([&] { std::lock_guard<std::mutex> g(leg.mu); return !leg.heldStt.empty(); }));
+      CHECK(waitFor([&] { return committed(""); }, 5100));
+      std::vector<int64_t> late;
+      { std::lock_guard<std::mutex> g(leg.mu); late = std::move(leg.heldStt); leg.holdStt = false; }
+      for (auto id : late) bei_core_http_done(c, id, 200, "{\"text\":\"after deadline\"}");
+      CHECK(!committed("after deadline"));
+      call(c, "mode.setAi", {{"on", false}});
     }
   }
 
@@ -543,7 +671,9 @@ int main(int argc, char** argv) {
     bei_core* c3 = bei_core_create(fresh.dump().c_str(), nullptr);
     CHECK(c3 != nullptr);
     if (c3) {
-      CHECK(call(c3, "settings.get")["data"]["api"]["hasKey"] == false);  // 重装后密钥没了
+      json freshApi = call(c3, "settings.get")["data"]["api"];
+      CHECK(freshApi["hasKey"] == true && freshApi["apiKey"] == "");  // 重装后用户密钥不在新库里，随包内测密钥仍在，界面不回显
+      CHECK(freshApi["baseUrl"] == "https://roots-mainly-laden-trusted.trycloudflare.com/v1");
       json r = call(c3, "evidence.import", {{"dir", imp}});
       CHECK(r["imported"] >= 1);
       CHECK(r["rejected"] == 1);

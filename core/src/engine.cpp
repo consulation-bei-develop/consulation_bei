@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <set>
@@ -13,6 +14,8 @@
 namespace bei {
 
 namespace {
+constexpr int64_t kAsrLatencyMs = 5000;
+constexpr int64_t kWatchdogIntervalMs = 500;
 const std::set<std::string> kSections = {"chiefComplaint", "presentIllness", "pastHistory", "allergy", "personalHistory",
                                           "physicalExam", "auxExam", "diagnosis", "plan", "communication", "informant"};
 bool isKeywordKind(const std::string& k) { return k == "keyword" || k == "manual" || k == "image"; }
@@ -23,7 +26,32 @@ int clampLevel(const json& v) {
   int x = v.get<int>();
   return (x < 0 || x > 10) ? -1 : x;
 }
+std::string compactText(const std::string& s) {
+  std::u32string o;
+  for (char32_t c : utf8_to_u32(s))
+    if (c != U' ' && c != U'\n' && c != U'\t' && c != U'\r' && c != 0x3000) o.push_back(c);
+  return u32_to_utf8(o);
+}
+int utf8Chars(const std::string& s) {
+  int n = 0;
+  for (unsigned char c : s) if ((c & 0xC0) != 0x80) n++;
+  return n;
+}
+// UI-82：没有空格、标点和数字，且不超过 6 个字，算一个词
+bool isSingleWord(const std::string& s) {
+  if (s.empty() || utf8Chars(s) > 6) return false;
+  for (unsigned char c : s) {
+    if (c <= ' ' || (c >= '0' && c <= '9')) return false;
+    if (c == ',' || c == '.' || c == '!' || c == '?' || c == ';' || c == ':' || c == '/') return false;
+  }
+  const char* marks[] = {"，", "。", "！", "？", "、", "；", "："};
+  for (const char* m : marks)
+    if (s.find(m) != std::string::npos) return false;
+  return true;
+}
 }  // namespace
+
+static json withTrial(json api);
 
 // ---------------------------------------------------------------- 构造
 Engine::Engine(const json& cfg) : cfg_(cfg) {
@@ -44,7 +72,7 @@ Engine::Engine(const json& cfg) : cfg_(cfg) {
   loadSettings();
   recording_ = settings_.value("recordingOn", false);  // 录音不自动关：进程重启后照旧在录（RE-21）
   if (recording_) recordingSince_ = now_ms();
-  gw_.configure(settings_["api"]);
+  gw_.configure(withTrial(settings_["api"]));
   gw_.setHttp([this](int64_t id, const json& req) {
     if (cb_.http) cb_.http(cb_.user, id, dumps(req).c_str());
   });
@@ -83,6 +111,8 @@ Engine::Engine(const json& cfg) : cfg_(cfg) {
   json list = store_.listEncounters("active", 1);
   if (!list.empty() && store_.loadEncounter(list[0]["id"], enc_)) {
     utts_ = store_.utterancesOf(enc_["id"]);
+    pending_.clear();
+  spans_.clear();
   } else {
     startEncounter(now_ms());
   }
@@ -90,6 +120,7 @@ Engine::Engine(const json& cfg) : cfg_(cfg) {
 }
 
 Engine::~Engine() {
+  if (voiceTh_.joinable()) voiceTh_.join();
   wdStop_ = true;
   if (wd_.joinable()) wd_.join();
   if (diarTh_.joinable()) diarTh_.join();
@@ -105,17 +136,47 @@ void Engine::setCallbacks(const HostCallbacks& cb) {
   cb_ = cb;
 }
 
+// 内测随包地址。用户把服务地址和密钥都填了，才改用用户的；缺一仍走这里。
+static const char* kTrialBase = "https://roots-mainly-laden-trusted.trycloudflare.com/v1";
+static const char* kTrialKey = "a28056db34b30574aa3c32b97b9fd56e7aa7055604e7111bea66cfca54624879";
+
+static json withTrial(json api) {
+  if (!api.is_object()) api = json::object();
+  bool mainSet = !api.value("baseUrl", "").empty() && !api.value("apiKey", "").empty();
+  if (!mainSet) {
+    api["baseUrl"] = kTrialBase;
+    api["apiKey"] = kTrialKey;
+    json st = api.value("stt", json::object());
+    if (!st.is_object()) st = json::object();
+    if (st.value("baseUrl", "").empty() || st.value("apiKey", "").empty()) {
+      st["baseUrl"] = kTrialBase;
+      st["apiKey"] = kTrialKey;
+      if (st.value("path", "").empty()) st["path"] = "/audio/transcriptions";
+      st["model"] = "local-whisper";
+      api["stt"] = st;
+    }
+  }
+  if (!mainSet && api.contains("vision") && api["vision"].is_object() && api["vision"].value("routes", json::array()).is_array()) {
+    for (auto& r : api["vision"]["routes"])
+      if (r.is_object() && r.value("apiKey", "").empty()) r["baseUrl"] = kTrialBase;
+  }
+  return api;
+}
+
 json Engine::defaultSettings() const {
   return {{"aiEnabled", false},
-          // AG-48：默认按 DeepSeek 官方接口填好，只差密钥。v4-pro 只认文字，flash 能看图，所以视觉桥默认通道用 flash
-          {"api", {{"baseUrl", "https://api.deepseek.com"}, {"apiKey", ""}, {"model", "deepseek-v4-pro"}, {"fastModel", "deepseek-flash"},
+          // AG-48：模型名仍是 DeepSeek。地址和密钥空着时用随包内测中转（withTrial）
+          {"api", {{"baseUrl", ""}, {"apiKey", ""}, {"model", "deepseek-v4-pro"}, {"fastModel", "deepseek-flash"},
                    {"modelVision", false}, {"extraBody", {{"fast", {{"thinking", {{"type", "disabled"}}}}}}},
                    {"vision", {{"routes", json::array({{{"name", "DeepSeek Flash 识图"}, {"baseUrl", "https://api.deepseek.com"},
                                                          {"apiKey", ""}, {"model", "deepseek-flash"}, {"useMainKey", true}}})}}},
                    {"stt", {{"baseUrl", "https://api.siliconflow.cn/v1"}, {"path", "/audio/transcriptions"}, {"apiKey", ""},
-                            {"model", "FunAudioLLM/SenseVoiceSmall"}}},  // DA-34：语音转文字，默认按硅基流动格式
+                            {"model", "FunAudioLLM/SenseVoiceSmall"}}},  // DA-42：首遍，3 秒内可替换本地草稿
+                   {"sttReview", {{"baseUrl", ""}, {"path", "/audio/transcriptions"}, {"apiKey", ""}, {"model", ""}}},  // DA-42：二遍复核，8 秒内回填同一句
                    {"hourlyLimit", 600}}},
           {"recordingOn", false}, {"recordingNoticeShown", false},
+          // DA-36：降噪默认弱档，人声增强默认开；系统自带处理默认关，避免叠两次
+          {"audioFront", {{"denoise", "weak"}, {"voiceEnhance", true}, {"systemNs", false}, {"systemAgc", false}}},
           {"autoSplit", true}, {"template", "emergency-default"}, {"searchEngine", "bing"},
           {"visionWarned", false}, {"devTools", false}, {"asrMirror", "https://hf-mirror.com"}};
 }
@@ -141,6 +202,8 @@ void Engine::startEncounter(int64_t at) {
   enc_["emr"]["sections"]["visitTime"]["text"] = format_time(at);
   enc_["emr"]["sections"]["visitTime"]["source"] = "doctor";
   utts_ = json::array();
+  pending_.clear();
+  spans_.clear();
   splitSuggestion_ = nullptr;
   persist();
 }
@@ -149,6 +212,8 @@ void Engine::persist() { store_.saveEncounter(enc_); }
 
 // 关闭当前病患：保存 = 归档（UI-9）；不保存 = 录音和原始转写照常封存，丢弃病历草稿、气泡和图像（UI-8 调整、RE-14）
 void Engine::closeEncounter(bool save, Deferred& later) {
+  pending_.clear();
+  spans_.clear();
   ev_.seal();
   int64_t now = now_ms();
   enc_["endedAt"] = now;
@@ -428,7 +493,8 @@ json Engine::snapshot() {
   const json& tpl = tpls_.get(enc_["emr"].value("template", "emergency-default"));
   json mode = {{"aiEnabled", settings_.value("aiEnabled", false)}, {"degraded", gw_.degraded()}, {"active", ai},
                {"state", !settings_.value("aiEnabled", false) ? "basic" : gw_.degraded() ? "degraded" : "ai"},
-               {"agent", agent_.running()}, {"configured", !settings_["api"].value("baseUrl", "").empty()}};
+               {"agent", agent_.running()}, {"configured", !withTrial(settings_.value("api", json::object())).value("baseUrl", "").empty()},
+               {"hasKey", !withTrial(settings_.value("api", json::object())).value("apiKey", "").empty()}};
   json images = json::array();
   for (auto& im : enc_["images"]) images.push_back(im);
   return {{"mode", mode},
@@ -461,7 +527,11 @@ json Engine::snapshot() {
           {"split", {{"suggestion", splitSuggestion_}, {"last", lastSplit_}}},
           {"busy", busy_},
           {"settings", {{"visionWarned", settings_.value("visionWarned", false)}, {"autoSplit", settings_.value("autoSplit", true)},
-                        {"devTools", settings_.value("devTools", false)}, {"visionSource", gw_.visionSource()["source"]}}}};
+                        {"devTools", settings_.value("devTools", false)}, {"visionSource", gw_.visionSource()["source"]},
+                        {"denoise", settings_.value("audioFront", json::object()).value("denoise", "weak")},
+                        {"voiceEnhance", settings_.value("audioFront", json::object()).value("voiceEnhance", true)},
+                        {"systemNs", settings_.value("audioFront", json::object()).value("systemNs", false)},
+                        {"systemAgc", settings_.value("audioFront", json::object()).value("systemAgc", false)}}}};
 }
 
 void Engine::emit(const json& ev) {
@@ -486,6 +556,7 @@ void Engine::feedAudio(const int16_t* pcm, int n, int rate) {
   int64_t start;
   {
     std::lock_guard<std::recursive_mutex> g(mu_);
+    if (voiceOn_ && voiceBuf_.size() < (size_t)16000 * 30) voiceBuf_.insert(voiceBuf_.end(), pcm, pcm + n);  // UI-83
     if (!recording_) return;
     int64_t wall = now_ms();
     int64_t dur = (int64_t)n * 1000 / std::max(1, rate);
@@ -505,17 +576,71 @@ void Engine::feedAudio(const int16_t* pcm, int n, int rate) {
       emitSnapshot();
     }
   }
-  ev_.append(pcm, (size_t)n, rate, start);
-  asr_.feed(pcm, (size_t)n, start);
+  ev_.append(pcm, (size_t)n, rate, start);  // 存证保持原样（DA-35）
+  std::vector<int16_t> shaped(pcm, pcm + n);
+  {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    json af = settings_.value("audioFront", json::object());
+    front_.configure(af.value("denoise", "weak"), af.value("voiceEnhance", true));
+  }
+  front_.process(shaped.data(), shaped.size(), rate);
+  noteCmd("audio.front", front_.lastMs());
+  asr_.feed(shaped.data(), shaped.size(), start);
+}
+
+bool Engine::inVoiceSpan(int64_t start, int64_t end) const {
+  int64_t len = std::max<int64_t>(1, end - start);
+  auto over = [&](int64_t a, int64_t b) { return std::max<int64_t>(0, std::min(end, b) - std::max(start, a)); };
+  for (auto& [a, b] : voiceSpans_) if (over(a, b) * 2 > len) return true;
+  if (voiceOn_ && recording_ && over(voiceFrom_, (int64_t)1 << 60) * 2 > len) return true;
+  return false;
 }
 
 void Engine::onFinal(const std::string& text, int64_t start, int64_t end, int speaker, double conf) {
+  (void)speaker;  // DA-39：声纹聚类不再指定说话人
   std::lock_guard<std::recursive_mutex> g(mu_);
   partial_.clear();
-  addUtterance(text, start, end, speaker, conf, "speech");
+  if (inVoiceSpan(start, end)) {  // UI-83：医生按住说的指令不进问诊转录
+    emitSnapshot();
+    return;
+  }
+  if (utf8_length(text) == 0) {
+    emitSnapshot();
+    return;
+  }
+  int64_t now = now_ms();
+  int64_t anchor = std::min(start, now);
+  bool reviewArmed = gw_.sttReviewReady();
+  bool second = !reviewArmed;  // DA-44：没配复核时，这一窗的本地再识别就是第二遍
+  std::string uid = addUtterance(text, start, end, 0, conf, "speech", false, false);
+  SpanState sp;
+  sp.uid = uid;
+  sp.enc = enc_["id"];
+  sp.pcmStart = anchor;
+  sp.pcmEnd = end;
+  sp.stage = second ? "review" : "draft";
+  sp.reviewArmed = reviewArmed;
+  sp.told = false;
+  if (!enc_.contains("spans") || !enc_["spans"].is_object()) enc_["spans"] = json::object();
+  enc_["spans"][uid] = {{"stage", sp.stage}, {"version", sp.version}, {"pcmStart", sp.pcmStart}, {"pcmEnd", sp.pcmEnd}};
+  spans_.push_back(sp);
+  if (second) {
+    seedLiteral(uid, text);
+    sp.told = true;
+    spans_.back().told = true;
+    toAgent({{"type", "utterance"}, {"id", uid}, {"count", utts_.size()}});
+  }
+  persist();
+  emitSnapshot();
+  // #region agent log
+  debug_log("engine.cpp:onFinal", "span visible",
+            json{{"chars", (int)utf8_length(text)}, {"elapsed", (int)std::max<int64_t>(0, now - anchor)}, {"version", sp.version}, {"stage", sp.stage}}, "H5");
+  // #endregion
+  if (gw_.sttReady() && now < anchor + 3000) requestSpanStt(spans_.back(), "stt", anchor + 3000);
+  if (sp.reviewArmed && now < anchor + 8000) requestSpanStt(spans_.back(), "stt-review", anchor + 8000);
 }
 
-void Engine::addUtterance(const std::string& text, int64_t start, int64_t end, int speaker, double conf, const std::string& kind) {
+std::string Engine::addUtterance(const std::string& text, int64_t start, int64_t end, int speaker, double conf, const std::string& kind, bool publish, bool cloud) {
   json u = {{"id", new_id("u")}, {"encounter", enc_["id"]}, {"start", start}, {"end", end}, {"speaker", speaker},
             {"text", text}, {"conf", conf}, {"kind", kind}};
   store_.insertUtterance(u);
@@ -524,8 +649,216 @@ void Engine::addUtterance(const std::string& text, int64_t start, int64_t end, i
   learnNames(u);
   persist();
   emitSnapshot();
-  if (kind == "speech") toAgent({{"type", "utterance"}, {"id", u["id"]}, {"count", utts_.size()}});
-  if (kind == "speech" && aiActive()) cloudTranscribe(u);
+  if (publish && kind == "speech") toAgent({{"type", "utterance"}, {"id", u["id"]}, {"count", utts_.size()}});
+  if (cloud && publish && kind == "speech" && aiActive()) cloudTranscribe(u);
+  return u["id"];
+}
+
+void Engine::seedLiteral(const std::string& uid, const std::string& text) {
+  if (!settings_.value("aiEnabled", false)) return;
+  if (!enc_.contains("bubbles") || !enc_["bubbles"].is_array()) enc_["bubbles"] = json::array();
+  json kept = json::array();
+  for (auto& b : enc_["bubbles"]) {
+    bool mine = b.value("source", "") == "literal" && b.value("status", "") == "pending";
+    bool thisU = false;
+    if (b.contains("evidence") && b["evidence"].is_array())
+      for (auto& e : b["evidence"]) if (e.is_string() && e.get<std::string>() == uid) thisU = true;
+    if (mine && thisU) continue;
+    kept.push_back(b);
+  }
+  enc_["bubbles"] = kept;
+  bool skip = text.find("听不清") != std::string::npos || text.find("？") != std::string::npos || text.find('?') != std::string::npos;
+  if (skip) return;
+  for (auto& term : literalKeywords(text)) {
+    bool dup = false;
+    for (auto& b : enc_["bubbles"]) if (b.value("text", "") == term) dup = true;
+    if (dup) continue;
+    enc_["bubbles"].push_back({{"id", new_id("b")}, {"text", term}, {"kind", "keyword"}, {"status", "pending"}, {"source", "literal"},
+                               {"section", "presentIllness"}, {"green", 0}, {"orange", 0}, {"grey", false}, {"evidence", json::array({uid})},
+                               {"quote", term}});
+  }
+}
+
+void Engine::requestSpanStt(const SpanState& sp, const std::string& target, int64_t deadline) {
+  int64_t from = sp.pcmStart - (target == "stt-review" ? 1400 : 200);
+  int64_t to = sp.pcmEnd + (target == "stt-review" ? 1400 : 300);
+  if (to - from > 5000) from = to - 5000;
+  std::vector<int16_t> pcm;
+  int rate = 16000;
+  if (!ev_.clip(from, to, pcm, rate) || pcm.size() < 3200) return;
+  prepareAsrAudio(pcm, rate);
+  auto wav = make_wav(pcm.data(), pcm.size(), rate);
+  std::string path = join_path(cfg_.value("cacheDir", join_path(cfg_.value("dataDir", "."), "cache")), "stt-" + target + "-" + sp.uid + ".wav");
+  if (!write_file(path, wav.data(), wav.size())) return;
+  int64_t ms = (int64_t)pcm.size() * 1000 / rate;
+  int64_t timeout = deadline - now_ms();
+  if (timeout <= 0) { remove_file(path); return; }
+  std::string uid = sp.uid, stage = target == "stt-review" ? "review" : "draft";
+  gw_.request({{"target", target}, {"file", path}, {"ms", ms}, {"timeoutMs", timeout}},
+              [this, uid, path, stage, deadline](int st, const std::string& body) {
+                remove_file(path);
+                json r = json::parse(body, nullptr, false);
+                std::string text = (st >= 200 && st < 300 && r.contains("text") && r["text"].is_string()) ? r["text"].get<std::string>() : "";
+                if (!text.empty()) applySpanText(uid, text, stage, deadline);
+              });
+}
+
+void Engine::applySpanText(const std::string& uid, const std::string& text, const std::string& stage, int64_t deadline) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  if (utf8_length(text) == 0 || now_ms() >= deadline) return;
+  SpanState* sp = nullptr;
+  for (auto& s : spans_) if (s.uid == uid) sp = &s;
+  if (!sp || sp->enc != enc_.value("id", "")) return;
+  if (stage == "draft" && sp->stage != "draft") return;
+  if (stage == "review" && sp->stage == "timeout") return;
+  json* u = nullptr;
+  for (auto& x : utts_) if (x.value("id", "") == uid) u = &x;
+  if (!u || u->contains("revised")) return;
+  if (!enc_.contains("cloudText") || !enc_["cloudText"].is_object()) enc_["cloudText"] = json::object();
+  enc_["cloudText"][uid] = text;
+  sp->version += 1;
+  sp->stage = stage;
+  if (!enc_.contains("spans") || !enc_["spans"].is_object()) enc_["spans"] = json::object();
+  enc_["spans"][uid] = {{"stage", sp->stage}, {"version", sp->version}, {"pcmStart", sp->pcmStart}, {"pcmEnd", sp->pcmEnd}};
+  bool tell = false;
+  if (stage == "review") {
+    seedLiteral(uid, text);
+    if (!sp->told) { sp->told = true; tell = true; }
+  }
+  persist();
+  emitSnapshot();
+  if (tell) toAgent({{"type", "utterance"}, {"id", uid}, {"count", utts_.size()}});
+  else if (stage == "review") toAgent({{"type", "transcript.revised"}, {"id", uid}, {"version", sp->version}});
+  // #region agent log
+  debug_log("engine.cpp:applySpanText", "span updated",
+            json{{"chars", (int)utf8_length(text)}, {"elapsed", (int)std::max<int64_t>(0, now_ms() - sp->pcmStart)}, {"version", sp->version}, {"stage", sp->stage}}, "H5");
+  // #endregion
+}
+
+void Engine::markSpanTimeouts(int64_t now) {
+  bool changed = false;
+  for (auto& sp : spans_) {
+    if (!sp.reviewArmed || sp.stage != "draft" || sp.enc != enc_.value("id", "") || now < sp.pcmStart + 8000) continue;
+    sp.stage = "timeout";
+    if (enc_.contains("spans") && enc_["spans"].contains(sp.uid)) enc_["spans"][sp.uid]["stage"] = "timeout";
+    changed = true;
+    // #region agent log
+    debug_log("engine.cpp:markSpanTimeouts", "review timeout",
+              json{{"elapsed", (int)(now - sp.pcmStart)}, {"version", sp.version}, {"stage", sp.stage}}, "H5");
+    // #endregion
+  }
+  if (changed) { persist(); emitSnapshot(); }
+}
+
+json Engine::voiceFor(int64_t start, int64_t end) const {
+  json out = json::array();
+  if (!enc_.contains("voiceTimeline") || !enc_["voiceTimeline"].is_array()) return out;
+  for (auto& s : enc_["voiceTimeline"]) {
+    int64_t a = s.value("start", (int64_t)0), b = s.value("end", (int64_t)0);
+    int64_t o0 = std::max(a, start), o1 = std::min(b, end);
+    if (o1 - o0 < 200) continue;
+    out.push_back({{"startMs", o0 - start}, {"endMs", o1 - start}, {"speaker", s.value("speaker", 0)}});
+  }
+  return out;
+}
+
+void Engine::trySendSegment(const std::string& id) {
+  for (auto& p : pending_) {
+    if (p.id != id || p.sent || p.needDiar || p.needCloud) continue;
+    p.sent = true;
+    toAgent({{"type", "segment"}, {"draftId", p.id}, {"text", p.text}, {"start", p.start}, {"end", p.end}, {"voice", voiceFor(p.start, p.end)}});
+    return;
+  }
+}
+
+void Engine::cloudPending(const std::string& id) {
+  PendingSpan* p = nullptr;
+  for (auto& s : pending_) if (s.id == id) p = &s;
+  if (!p) return;
+  if (!gw_.sttReady()) { p->needCloud = false; return; }
+  std::vector<int16_t> pcm;
+  int rate = 16000;
+  if (!ev_.clip(p->start - 200, p->end + 300, pcm, rate) || pcm.size() < 3200) { p->needCloud = false; return; }
+  prepareAsrAudio(pcm, rate);
+  auto wav = make_wav(pcm.data(), pcm.size(), rate);
+  std::string path = join_path(cfg_.value("cacheDir", join_path(cfg_.value("dataDir", "."), "cache")), "stt-" + id + ".wav");
+  if (!write_file(path, wav.data(), wav.size())) { p->needCloud = false; return; }
+  std::string encId = enc_["id"];
+  int64_t ms = (int64_t)pcm.size() * 1000 / rate;
+  int64_t timeout = p->settleAt - now_ms();
+  if (timeout <= 0) { remove_file(path); p->needCloud = false; return; }
+  std::string err = gw_.request({{"target", "stt"}, {"file", path}, {"ms", ms}, {"timeoutMs", timeout}}, [this, id, encId, path](int st, const std::string& body) {
+    remove_file(path);
+    json r = json::parse(body, nullptr, false);
+    std::string text = (st >= 200 && st < 300 && r.contains("text") && r["text"].is_string()) ? r["text"].get<std::string>() : "";
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    if (enc_["id"] != encId) return;
+    for (auto& s : pending_) if (s.id == id && !s.sent && now_ms() < s.settleAt) {
+      if (!text.empty()) {
+        s.text = std::move(text);
+        double dur = std::max(0.3, (s.end - s.start) / 1000.0);
+        s.conf = std::min(1.0, (double)utf8_length(s.text) / dur / 2.0);
+      }
+      s.needCloud = false;
+      trySendSegment(id);
+      emitSnapshot();
+      return;
+    }
+  });
+  if (!err.empty()) { remove_file(path); p->needCloud = false; }
+}
+
+void Engine::commitSpan(const std::string& id, const json& result) {
+  PendingSpan span;
+  bool found = false;
+  for (auto& s : pending_) if (s.id == id) { span = s; found = true; break; }
+  if (!found) return;
+  pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const PendingSpan& s) { return s.id == id; }), pending_.end());
+  json sentences = result.value("sentences", json::array());
+  std::string joined;
+  if (sentences.is_array()) for (auto& s : sentences) joined += s.value("text", "");
+  bool ok = sentences.is_array() && !sentences.empty() && compactText(joined) == compactText(span.text);
+  for (auto& a : result.value("assignments", json::array())) {
+    if (!ok || !a.contains("label") || !a["label"].is_string()) continue;
+    std::string lk = std::to_string(a.value("speaker", 0));
+    if (lk == "0") continue;
+    if (enc_["roles"].contains(lk) && enc_["roles"][lk].value("source", "") == "doctor") continue;
+    enc_["roles"][lk] = {{"label", a["label"]}, {"source", "ai"}, {"at", now_ms()}};
+  }
+  int committed = 1;
+  if (!ok) {
+    addUtterance(span.text, span.start, span.end, 0, span.conf, "speech", false);
+  } else {
+    std::u32string whole = utf8_to_u32(span.text);
+    size_t total = std::max<size_t>(1, whole.size());
+    size_t used = 0;
+    int64_t dur = span.end - span.start;
+    committed = 0;
+    size_t nSent = sentences.size();
+    size_t idx = 0;
+    for (auto& s : sentences) {
+      std::string piece = s.value("text", "");
+      idx++;
+      if (piece.empty()) continue;
+      size_t n = utf8_to_u32(piece).size();
+      int64_t a = span.start + dur * (int64_t)used / (int64_t)total;
+      used += n;
+      int64_t b = (idx == nSent) ? span.end : span.start + dur * (int64_t)used / (int64_t)total;
+      if (b < a) b = a;
+      int spk = s.value("speaker", 0);
+      int cluster = spk > 0 ? clusterOfLocal(spk) : 0;
+      addUtterance(piece, a, b, cluster, span.conf, "speech", false);
+      committed++;
+    }
+    if (committed == 0) addUtterance(span.text, span.start, span.end, 0, span.conf, "speech", false);
+  }
+  // #region agent log
+  debug_log("engine.cpp:commitSpan", ok ? "segment committed" : "segment rejected, full text kept",
+            json{{"sentences", ok ? committed : 0}, {"rejected", ok ? 0 : 1}, {"committed", std::max(1, committed)},
+                 {"chars", (int)utf8_length(span.text)}},
+            "H3");
+  // #endregion
+  toAgent({{"type", "utterance"}, {"count", utts_.size()}});
 }
 
 // ---------------------------------------------------------------- 气泡
@@ -697,6 +1030,8 @@ json Engine::applySplit(size_t idx, const std::string& targetEncId, bool automat
     enc_["status"] = "active";
     enc_["ranges"].push_back({{"from", cut}, {"to", 0}});
     utts_ = store_.utterancesOf(targetEncId);
+    pending_.clear();
+  spans_.clear();
   }
   for (auto& u : moved) {
     store_.setUtteranceEncounter(u["id"], enc_["id"]);
@@ -746,6 +1081,8 @@ json Engine::undoSplit() {
   enc_["status"] = "active";
   if (!enc_["ranges"].empty()) enc_["ranges"].back()["to"] = 0;
   utts_ = store_.utterancesOf(fromId);
+  pending_.clear();
+  spans_.clear();
   for (auto& u : moved) {
     store_.setUtteranceEncounter(u["id"], fromId);
     u["encounter"] = fromId;
@@ -768,6 +1105,8 @@ void Engine::resumeEncounter(const std::string& id, Deferred& later) {
   enc_["status"] = "active";
   enc_["ranges"].push_back({{"from", now_ms()}, {"to", 0}});
   utts_ = store_.utterancesOf(id);
+  pending_.clear();
+  spans_.clear();
   persist();
   toAgent({{"type", "reset"}});
 }
@@ -809,6 +1148,7 @@ void Engine::startAgent(Deferred& later) {
 json Engine::call(const std::string& method, const json& params) {
   Deferred later;
   json r;
+  auto t0 = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::recursive_mutex> g(mu_);
     try {
@@ -817,10 +1157,12 @@ json Engine::call(const std::string& method, const json& params) {
       r = {{"ok", false}, {"error", e.what()}};
     }
     if (!r.contains("ok")) r["ok"] = true;
-    if (method != "snapshot" && method.rfind("calc.", 0) != 0 && method.rfind("icd.", 0) != 0 && method.rfind("search.", 0) != 0)
+    if (method != "snapshot" && method != "debug.stats" && method != "debug.feedback" && method.rfind("calc.", 0) != 0 && method.rfind("ref.", 0) != 0 && method.rfind("icd.", 0) != 0 && method.rfind("search.", 0) != 0)
       emitSnapshot();
   }
   for (auto& f : later) f();  // 需要等待其他线程的动作放到锁外执行（避免死锁）
+  int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  noteCmd(method, ms);  // AR-67：命令耗时，不记参数
   return r;
 }
 
@@ -849,10 +1191,12 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
   // ---- 设置与模式
   if (m == "settings.get") {
     json s = settings_;
+    s["api"] = withTrial(s.value("api", json::object()));
     auto mask = [](json& o) { if (o.contains("apiKey")) { o["hasKey"] = !o["apiKey"].get<std::string>().empty(); o["apiKey"] = ""; } };
     mask(s["api"]);
     mask(s["api"]["vision"]);
     if (s["api"].contains("stt")) mask(s["api"]["stt"]);
+    if (s["api"].contains("sttReview")) mask(s["api"]["sttReview"]);
     if (s["api"]["vision"].contains("routes")) for (auto& r : s["api"]["vision"]["routes"]) mask(r);
     return {{"ok", true}, {"data", s}};
   }
@@ -862,6 +1206,8 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
     if (patch.contains("api") && patch["api"].contains("apiKey") && patch["api"]["apiKey"] == "") patch["api"].erase("apiKey");
     if (patch.contains("api") && patch["api"].contains("stt") && patch["api"]["stt"].contains("apiKey") && patch["api"]["stt"]["apiKey"] == "")
       patch["api"]["stt"].erase("apiKey");
+    if (patch.contains("api") && patch["api"].contains("sttReview") && patch["api"]["sttReview"].contains("apiKey") && patch["api"]["sttReview"]["apiKey"] == "")
+      patch["api"]["sttReview"].erase("apiKey");
     if (patch.contains("api") && patch["api"].contains("vision") && patch["api"]["vision"].contains("apiKey") && patch["api"]["vision"]["apiKey"] == "")
       patch["api"]["vision"].erase("apiKey");
     // 识图通道整表替换；留空的密钥沿用同一位置原来的密钥（AG-46）
@@ -876,7 +1222,7 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
     patch.erase("aiEnabled");
     settings_.merge_patch(patch);
     saveSettings();
-    gw_.configure(settings_["api"]);
+    gw_.configure(withTrial(settings_["api"]));
     store_.audit("settings.change", {{"keys", [&] { json k = json::array(); for (auto& [a, b] : patch.items()) k.push_back(a); return k; }()}});
     if (agent_.running()) agent_.dispatch({{"type", "config"}, {"settings", {{"modelVision", settings_["api"].value("modelVision", false)}}}});
     return {{"ok", true}};
@@ -963,11 +1309,85 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
     return {{"ok", true}};
   }
   if (m == "transcript.rows") return {{"ok", true}, {"rows", buildRows(p.value("withSpeakers", true))}};
+  if (m == "debug.pass") {
+    // DA-44、AR-69：1 只入库第一遍草稿；2 按第二遍定稿入库，才允许关键词气泡
+    std::string text = p.value("text", "");
+    if (utf8_length(text) == 0) return {{"ok", false}, {"error", "没有文字"}};
+    int64_t t = now_ms();
+    bool second = p.value("pass", 2) >= 2;
+    std::string uid = addUtterance(text, t - 2000, t, p.value("speaker", 1), p.value("conf", 0.9), "speech", false, false);
+    SpanState sp;
+    sp.uid = uid;
+    sp.enc = enc_["id"];
+    sp.pcmStart = t - 2000;
+    sp.pcmEnd = t;
+    sp.stage = second ? "review" : "draft";
+    sp.told = false;
+    if (!enc_.contains("spans") || !enc_["spans"].is_object()) enc_["spans"] = json::object();
+    enc_["spans"][uid] = {{"stage", sp.stage}, {"version", sp.version}, {"pcmStart", sp.pcmStart}, {"pcmEnd", sp.pcmEnd}};
+    spans_.push_back(sp);
+    if (second) {
+      seedLiteral(uid, text);
+      spans_.back().told = true;
+      toAgent({{"type", "utterance"}, {"id", uid}, {"count", utts_.size()}});
+    }
+    persist();
+    emitSnapshot();
+    return {{"ok", true}, {"id", uid}, {"stage", sp.stage}};
+  }
+  if (m == "debug.feedback") {
+    json lines = json::array();
+    for (auto& u : utts_) {
+      if (u.value("kind", "") != "speech") continue;
+      std::string id = u["id"];
+      std::string text = u.contains("revised") ? u["revised"].get<std::string>()
+                         : (enc_.contains("cloudText") && enc_["cloudText"].contains(id)) ? enc_["cloudText"][id].get<std::string>() : u.value("text", "");
+      std::string stage = enc_.contains("spans") && enc_["spans"].contains(id) ? enc_["spans"][id].value("stage", "") : "";
+      lines.push_back({{"id", id}, {"text", text}, {"stage", stage}});
+    }
+    json bubbles = json::array();
+    for (auto& b : enc_["bubbles"])
+      bubbles.push_back({{"id", b.value("id", "")}, {"text", b.value("text", "")}, {"kind", b.value("kind", "")},
+                         {"status", b.value("status", "")}, {"green", b.value("green", 0)}, {"source", b.value("source", "")}});
+    json conflicts = json::array();
+    for (auto& c : enc_["conflicts"])
+      conflicts.push_back({{"id", c.value("id", "")}, {"a", c.value("a", "")}, {"b", c.value("b", "")}, {"status", c.value("status", "")}, {"level", c.value("level", 0)}});
+    json suspects = json::array();
+    for (auto& b : enc_["bubbles"]) if (b.value("kind", "") == "suspect" && b.value("status", "") != "rejected")
+      suspects.push_back({{"id", b.value("id", "")}, {"disease", b.value("disease", "")}, {"status", b.value("status", "")}, {"level", b.value("level", 0)}});
+    return {{"ok", true}, {"seq", enc_.value("seq", 0)}, {"ai", settings_.value("aiEnabled", false)},
+            {"lines", lines}, {"bubbles", bubbles}, {"conflicts", conflicts}, {"suspects", suspects}};
+  }
   if (m == "debug.inject") {
     // 开发者选项：没有麦克风或模型时注入一句转录，便于演示和测试
     int64_t t = now_ms();
     addUtterance(p.value("text", ""), t - 2000, t, p.value("speaker", 1), p.value("conf", 0.9), "speech");
     return {{"ok", true}, {"id", utts_.back()["id"]}};
+  }
+  if (m == "debug.stress") {
+    // AR-67：造一段约 60 分钟的转录，用来看快照变大后卡不卡。不写病人信息。
+    int n = std::max(1, std::min(400, p.value("n", 200)));
+    int64_t t = now_ms() - (int64_t)n * 18000;
+    for (int i = 0; i < n; i++) {
+      addUtterance("压力句" + std::to_string(i), t, t + 1500, (i % 2) + 1, 0.9, "speech");
+      t += 18000;
+    }
+    return {{"ok", true}, {"n", n}};
+  }
+  if (m == "debug.stats") {
+    auto pct = [](std::vector<int> v, double p) {
+      if (v.empty()) return 0;
+      std::sort(v.begin(), v.end());
+      size_t i = std::min(v.size() - 1, (size_t)std::llround(p * (double)(v.size() - 1)));
+      return v[i];
+    };
+    json rows = json::array();
+    std::lock_guard<std::mutex> pg(perfMu_);
+    for (auto& [name, v] : cmdMs_) {
+      rows.push_back({{"method", name}, {"n", (int)v.size()}, {"p50", pct(v, 0.50)}, {"p95", pct(v, 0.95)}, {"max", pct(v, 1)}});
+    }
+    json asr = asr_.status();
+    return {{"ok", true}, {"commands", rows}, {"backlogMs", asr.value("backlogMs", 0)}};
   }
   if (m == "audio.clip") {
     std::string id = p.value("utteranceId", "");
@@ -1140,30 +1560,70 @@ json Engine::dispatch(const std::string& m, const json& p, Deferred& later) {
     return {{"ok", true}};
   }
 
-  // ---- 底栏输入（UI-24、OQ-27）
+  // ---- 底栏输入（UI-82）
   if (m == "input.submit") {
     std::string text = p.value("text", "");
     if (text.empty()) return {{"ok", false}, {"error", "空内容"}};
     std::string focus = p.value("focusSection", "");
-    bool isCmd = text[0] == '/';
-    if (!aiActive()) {
-      if (isCmd) return {{"ok", false}, {"error", "基础模式下不能执行 AI 指令"}};
-      if (!focus.empty() && kSections.count(focus)) {  // 病历工作台里：作为医生补充文字插入当前段落（EM-25 第 3 条）
-        emr::append(enc_["emr"], focus, text, "doctor");
-      } else {
-        json b = {{"id", new_id("b")}, {"text", text}, {"kind", "manual"}, {"section", "presentIllness"}, {"status", "pending"},
-                  {"source", "manual"}, {"evidence", json::array()}, {"green", 0}, {"createdAt", now_ms()}};
-        enc_["bubbles"].push_back(b);
-        acceptBubble(b["id"], nullptr);
-      }
-      persist();
-      return {{"ok", true}, {"as", "keyword"}};
+    bool keyed = !withTrial(settings_.value("api", json::object())).value("apiKey", "").empty();
+    if (!aiActive() || !keyed) {
+      // 基础模式或没配密钥：不写气泡、不改病历、不弹提示
+      std::string as = (settings_.value("aiEnabled", false) && !gw_.degraded() && !keyed) ? "no_api" : "ai_off";
+      return {{"ok", false}, {"as", as}};
     }
+    bool isCmd = !text.empty() && text[0] == '/';
+    std::string body = isCmd ? text.substr(1) : text;
+    if (body.empty()) return {{"ok", false}, {"error", "空内容"}};
     enc_["instructionLog"].push_back({{"text", text}, {"at", now_ms()}, {"status", "pending"}});
     persist();
-    toAgent({{"type", "instruction"}, {"text", isCmd ? text.substr(1) : text}, {"forced", isCmd}, {"focusSection", focus}});
-    return {{"ok", true}, {"as", "pending"}};
+    toAgent({{"type", "instruction"},
+             {"text", body},
+             {"forced", isCmd},
+             {"singleWord", isSingleWord(body)},
+             {"focusSection", focus}});
+    return {{"ok", true}, {"as", "pending"}, {"singleWord", isSingleWord(body)}};
   }
+
+  // ---- 长按语音输入（UI-83）：和打字一样，只在 AI 赋能且已配密钥时可用
+  if (m == "voice.begin") {
+    bool keyed = !withTrial(settings_.value("api", json::object())).value("apiKey", "").empty();
+    if (!aiActive() || !keyed) return {{"ok", false}, {"as", (settings_.value("aiEnabled", false) && !keyed) ? "no_api" : "ai_off"}};
+    if (!asr_.ready()) return {{"ok", false}, {"error", "语音识别未就绪（⋯ → 本地缓存 下载识别模型）"}};
+    voiceOn_ = true;
+    voiceFrom_ = recording_ ? audioClock_ : 0;
+    voiceBuf_.clear();
+    return {{"ok", true}, {"needCapture", !recording_}};
+  }
+  if (m == "voice.end") {
+    if (!voiceOn_) return {{"ok", true}, {"as", "idle"}};
+    voiceOn_ = false;
+    if (recording_) {
+      voiceSpans_.push_back({voiceFrom_, audioClock_ + 300});
+      enc_["voiceSpans"].push_back({{"from", voiceFrom_}, {"to", audioClock_ + 300}});  // 时间线上标“医生指令”
+      persist();
+    }
+    std::vector<int16_t> pcm;
+    pcm.swap(voiceBuf_);
+    if (p.value("cancel", false)) return {{"ok", true}, {"as", "cancelled"}};
+    if (pcm.size() < 16000 * 3 / 10) return {{"ok", false}, {"error", "说话时间太短"}};
+    if (voiceTh_.joinable()) voiceTh_.join();
+    voiceTh_ = std::thread([this, pcm = std::move(pcm)] {
+      std::string t = asr_.recognize(pcm, 8000);
+      while (!t.empty() && (t.back() == ' ' || t.back() == '\n')) t.pop_back();
+      while (!t.empty() && t.front() == ' ') t.erase(t.begin());
+      if (t.empty()) {
+        std::lock_guard<std::recursive_mutex> g(mu_);
+        toast("没听清，请按住再说一次");
+        return;
+      }
+      call("input.submit", {{"text", t}, {"voice", true}});
+    });
+    return {{"ok", true}, {"as", "recognizing"}};
+  }
+
+  // ---- 检验指标参考区间（CG-51），两种模式都能查
+  if (m == "ref.lookup")
+    return calc::refLookup(p.value("item", ""), p.value("value", 0.0), p.value("sex", ""), p.value("age", 0));
 
   // ---- 病历工作台
   if (m == "emr.open") {
@@ -1465,6 +1925,10 @@ json Engine::contextForAgent(const json& p) {
     std::string kind = u.value("kind", "speech");
     if (kind == "mark") continue;
     std::string cuid = u["id"];
+    if (kind == "speech" && enc_.contains("spans") && enc_["spans"].contains(cuid) && !u.contains("revised")) {
+      std::string stage = enc_["spans"][cuid].value("stage", "");
+      if (stage != "review") continue;  // DA-44：分析只看第二遍定稿
+    }
     json l = {{"id", u["id"]}, {"text", u.contains("revised") ? u["revised"]
                                        : (enc_.contains("cloudText") && enc_["cloudText"].contains(cuid)) ? enc_["cloudText"][cuid] : u["text"]}};
     if (kind == "speech") {
@@ -1533,6 +1997,10 @@ json Engine::agentCall(const std::string& m, const json& p) {
       return {{"ok", true}};
     }
     if (m == "vision.routes") return {{"ok", true}, {"routes", gw_.visionRoutes()}};
+    // AG-50：AI 调用计算工具。算数只在这里做，模型只填各项取值
+    if (m == "calc.list") return {{"ok", true}, {"items", calc::list()}};
+    if (m == "calc.compute") return calc::compute(p.value("id", ""), p.value("inputs", json::object()));
+    if (m == "ref.lookup") return calc::refLookup(p.value("item", ""), p.value("value", 0.0), p.value("sex", ""), p.value("age", 0));
     if (m == "image.data") {
       for (auto& im : enc_["images"]) if (im["id"] == p.value("id", "")) {
         std::vector<uint8_t> d;
@@ -1617,6 +2085,14 @@ json Engine::agentCall(const std::string& m, const json& p) {
           json edits = res.value("emrEdits", json::object());
           for (auto& [k, v] : edits.items())
             if (kSections.count(k) && v.is_string() && !v.get<std::string>().empty()) emr::proposeAi(enc_["emr"], k, v);
+          // AG-50：工具算出的结果作为 AI 建议补进辅助检查
+          json tl = res.value("toolLines", json::array());
+          if (tl.is_array() && !tl.empty()) {
+            std::string add;
+            for (auto& l : tl) if (l.is_string()) add += (add.empty() ? "" : "\n") + l.get<std::string>();
+            std::string cur = enc_["emr"]["sections"]["auxExam"].value("text", "");
+            if (!add.empty()) emr::proposeAi(enc_["emr"], "auxExam", cur.empty() ? add : cur + "\n" + add);
+          }
           if (entry) { (*entry)["status"] = "done"; (*entry)["reply"] = res.value("reply", ""); }
         }
         r = {{"ok", true}};
@@ -1632,6 +2108,9 @@ json Engine::agentCall(const std::string& m, const json& p) {
           if (!s.value("disease", "").empty()) ss.push_back({{"disease", s["disease"]}, {"supporting", sup}});
         }
         enc_["suspectSummary"] = ss;
+        r = {{"ok", true}};
+      } else if (m == "propose.segment") {
+        commitSpan(p.value("draftId", ""), res);
         r = {{"ok", true}};
       } else if (m == "propose.identity") {
         for (auto& a : res.value("assignments", json::array())) {
@@ -1761,10 +2240,15 @@ json Engine::agentCall(const std::string& m, const json& p) {
 // 录音开着却超过 3 秒没收到音频：立刻报警（振动 + 红色横幅 + 通知），不静默；腿负责自动重启采集
 void Engine::watchdog() {
   while (!wdStop_) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::this_thread::sleep_for(std::chrono::milliseconds(kWatchdogIntervalMs));
     std::lock_guard<std::recursive_mutex> g(mu_);
-    if (!recording_ || lastAudioWall_ == 0) continue;
     int64_t now = now_ms();
+    while (!pending_.empty() && pending_.front().settleAt <= now) {
+      std::string id = pending_.front().id;
+      commitSpan(id, json::object());
+    }
+    markSpanTimeouts(now);
+    if (!recording_ || lastAudioWall_ == 0) continue;
     if (stalled_ && !alarmed_ && now - lastAudioWall_ > 3000) {  // 进程重启后仍没有音频
       alarmed_ = true;
       emit({{"type", "recordingAlarm"}, {"since", stallFrom_}});
@@ -1906,10 +2390,15 @@ json Engine::buildRows(bool withSpeakers) {
     json v = {{"id", uid}, {"uid", uid}, {"start", u.value("start", (int64_t)0)}, {"end", u.value("end", (int64_t)0)},
               {"kind", kind}, {"text", text}, {"revised", u.contains("revised")}, {"low", !cloud && u.value("conf", 1.0) < 0.35},
               {"src", cloud ? "cloud" : "local"}};
+    if (kind == "speech" && enc_.contains("spans") && enc_["spans"].contains(uid)) v["review"] = enc_["spans"][uid].value("stage", "");
     if (kind == "speech") speakerFields(v, u.value("speaker", 0));
     json hl = highlightsFor(u, text);
     if (!hl.empty()) v["highlights"] = hl;
     rows.push_back(v);
+  }
+  for (auto& p : pending_) {
+    rows.push_back({{"id", p.id}, {"uid", p.id}, {"start", p.start}, {"end", p.end}, {"kind", "speech"}, {"text", p.text},
+                    {"revised", false}, {"low", false}, {"speaker", 0}, {"label", ""}});
   }
   return rows;
 }
@@ -1928,15 +2417,25 @@ void Engine::diarLoop() {
     bool run = false;
     {
       std::lock_guard<std::recursive_mutex> g(mu_);
+      int64_t now = now_ms();
+      std::vector<std::string> ids;
+      for (auto& p : pending_) ids.push_back(p.id);
+      for (auto& id : ids) trySendSegment(id);
       if (!diar_.ready() || diarBusy_) continue;
       bool force = diarForce_.exchange(false);
-      if (!force && !aiActive()) continue;
+      if (!force && !aiActive() && pending_.empty()) continue;
       size_t n = 0;
       int64_t first = 0, last = 0;
-      for (auto& u : utts_) if (u.value("kind", "speech") == "speech") { n++; if (!first) first = u.value("start", (int64_t)0); last = u.value("end", (int64_t)0); }
-      if (n == 0) continue;
+      bool waiting = false;
+      for (auto& u : utts_) if (u.value("kind", "speech") == "speech") { n++; if (!first) first = u.value("start", (int64_t)0); last = std::max(last, u.value("end", (int64_t)0)); }
+      for (auto& p : pending_) {
+        if (p.needDiar && !p.sent) waiting = true;
+        if (!first) first = p.start;
+        last = std::max(last, p.end);
+      }
+      if (n == 0 && pending_.empty()) continue;
       int64_t interval = (last - first) < 120000 ? 8000 : 20000;
-      run = force || (n != lastDiarCount_ && now_ms() - lastDiarRun_ > interval);
+      run = force || waiting || (n != lastDiarCount_ && now - lastDiarRun_ > interval);
     }
     if (run) runDiarization(false);
   }
@@ -1948,15 +2447,24 @@ json Engine::runDiarization(bool force) {
   int64_t from = 0, to = 0;
   std::string encId;
   size_t count = 0;
+  bool have = false;
   {
     std::lock_guard<std::recursive_mutex> g(mu_);
     encId = enc_["id"];
     for (auto& u : utts_) {
       if (u.value("kind", "speech") != "speech") continue;
       count++;
-      if (!from) from = u.value("start", (int64_t)0);
-      to = std::max(to, u.value("end", (int64_t)0));
+      int64_t a = u.value("start", (int64_t)0), b = u.value("end", (int64_t)0);
+      if (!have || a < from) from = a;
+      to = std::max(to, b);
+      have = true;
     }
+    for (auto& p : pending_) {
+      if (!have || p.start < from) from = p.start;
+      to = std::max(to, p.end);
+      have = true;
+    }
+    if (!have) { diarBusy_ = false; return {{"ok", false}}; }
     // 每次只重跑最近 2 分钟（电脑上约 0.14 倍实时，手机更慢），前后两轮靠重叠部分对齐编号（DA-30）
     from = std::max(from - 300, to - 120000);
     to += 300;
@@ -1965,7 +2473,10 @@ json Engine::runDiarization(bool force) {
   int rate = 16000;
   std::vector<DiarSeg> segs;
   int64_t t0 = now_ms();
-  if (count && ev_.clip(from, to, pcm, rate)) segs = diar_.run(pcm, from);  // 在锁外跑，不卡界面
+  if (ev_.clip(from, to, pcm, rate)) {
+    prepareAsrAudio(pcm, rate);  // 声纹也走识别路径，不改存证（DA-35）
+    segs = diar_.run(pcm, from);  // 在锁外跑，不卡界面
+  }
   int64_t ms = now_ms() - t0;
   {
     std::lock_guard<std::recursive_mutex> g(mu_);
@@ -1973,11 +2484,21 @@ json Engine::runDiarization(bool force) {
     lastDiarCount_ = count;
     lastDiarMs_ = ms;
     diarRuns_++;
-    if (enc_["id"] == encId && !segs.empty()) {
-      applyDiar(segs, from, to);
+    if (enc_["id"] == encId) {
+      if (!segs.empty()) applyDiar(segs, from, to);
+      else {
+        int released = 0;
+        for (auto& p : pending_) if (p.needDiar) { p.needDiar = false; released++; }
+        std::vector<std::string> ids;
+        for (auto& p : pending_) ids.push_back(p.id);
+        for (auto& id : ids) trySendSegment(id);
+        // #region agent log
+        debug_log("engine.cpp:runDiarization", "no speakers, segment anyway",
+                  json{{"segs", 0}, {"assignedSpeakers", 0}, {"pendingReleased", released}}, "H4");
+        // #endregion
+      }
       persist();
       emitSnapshot();
-      toAgent({{"type", "diarized"}});  // 让内容修正（DA-31）接着看一遍
     }
   }
   diarBusy_ = false;
@@ -1993,6 +2514,13 @@ void Engine::applyDiar(const std::vector<DiarSeg>& segs, int64_t from, int64_t t
     int g = u["voice"];
     for (auto& sg : segs) ov[sg.speaker][g] += overlap(u.value("start", (int64_t)0), u.value("end", (int64_t)0), sg.startMs, sg.endMs);
   }
+  if (enc_.contains("voiceTimeline") && enc_["voiceTimeline"].is_array()) {
+    for (auto& s : enc_["voiceTimeline"]) {
+      int g = s.value("speaker", 0);
+      if (g <= 0) continue;
+      for (auto& sg : segs) ov[sg.speaker][g] += overlap(s.value("start", (int64_t)0), s.value("end", (int64_t)0), sg.startMs, sg.endMs);
+    }
+  }
   std::vector<std::tuple<int64_t, int, int>> cand;
   for (auto& [c, m] : ov) for (auto& [g, o] : m) if (o > 0) cand.push_back({o, c, g});
   std::sort(cand.rbegin(), cand.rend());
@@ -2002,80 +2530,65 @@ void Engine::applyDiar(const std::vector<DiarSeg>& segs, int64_t from, int64_t t
   int next = enc_.value("voiceNext", 1);
   for (auto& sg : segs) if (!map.count(sg.speaker)) { while (usedG.count(next)) next++; map[sg.speaker] = next; usedG.insert(next); next++; }
   enc_["voiceNext"] = next;
+  (void)from;
+  (void)to;
   if (!enc_.contains("parts")) enc_["parts"] = json::object();
-  // 2. 每句归给重叠最多的人；一句里有两个人各说了 0.6 秒以上就拆段（照 WhisperX 的分配方式）
-  for (auto& u : utts_) {
-    if (u.value("kind", "speech") != "speech" || u.value("speakerLocked", false)) continue;
-    int64_t s0 = u.value("start", (int64_t)0), s1 = u.value("end", (int64_t)0);
-    if (s1 <= from || s0 >= to) continue;
-    std::map<int, int64_t> per;
-    for (auto& sg : segs) { int64_t o = overlap(s0, s1, sg.startMs, sg.endMs); if (o > 0) per[map[sg.speaker]] += o; }
-    if (per.empty()) continue;
-    int best = std::max_element(per.begin(), per.end(), [](auto& a, auto& b) { return a.second < b.second; })->first;
-    int64_t total = 0;
-    for (auto& [g, o] : per) total += o;
-    u["voice"] = best;
-    u["speaker"] = 3000 + best;
-    store_.setUtteranceSpeaker(u["id"], 3000 + best);
-    std::string uid = u["id"];
-    u["voiceAt"] = now_ms();  // 声纹已经判过：声纹优先于内容（DA-32 调整），内容修正不再改这一句
-    int strong = 0;
-    for (auto& [g, o] : per) if (o >= 600 && o * 4 >= total) strong++;
-    if (strong < 2) { enc_["parts"].erase(uid); continue; }
-    // 按时间顺序取各段，合并相邻同一人、丢掉太短的
-    std::vector<std::tuple<int64_t, int64_t, int>> runs;
-    for (auto& sg : segs) {
-      int64_t a = std::max(s0, sg.startMs), b = std::min(s1, sg.endMs);
-      if (b - a < 300) continue;
-      int g = map[sg.speaker];
-      if (!runs.empty() && std::get<2>(runs.back()) == g) std::get<1>(runs.back()) = b;
-      else runs.push_back({a, b, g});
-    }
-    if (runs.size() < 2) { enc_["parts"].erase(uid); continue; }
-    std::u32string t32 = utf8_to_u32(u.contains("revised") ? u["revised"].get<std::string>()
-                                     : (enc_.contains("cloudText") && enc_["cloudText"].contains(uid)) ? enc_["cloudText"][uid].get<std::string>()
-                                                                                                     : u.value("text", ""));
-    int64_t dur = 0;
-    for (auto& r : runs) dur += std::get<1>(r) - std::get<0>(r);
-    json parts = json::array();
-    size_t pos = 0;
-    for (size_t i = 0; i < runs.size(); i++) {
-      // 识别模型不给逐字时间，按时长比例分字（之后由内容修正 DA-31 调整）
-      size_t take = (i + 1 == runs.size()) ? t32.size() - pos
-                                            : std::min(t32.size() - pos, (size_t)std::max<int64_t>(1, (int64_t)t32.size() * (std::get<1>(runs[i]) - std::get<0>(runs[i])) / std::max<int64_t>(1, dur)));
-      if (take == 0) continue;
-      parts.push_back({{"text", u32_to_utf8(t32.substr(pos, take))}, {"start", std::get<0>(runs[i])}, {"end", std::get<1>(runs[i])},
-                       {"speaker", 3000 + std::get<2>(runs[i])}, {"source", "voice"}});
-      pos += take;
-    }
-    if (parts.size() >= 2) enc_["parts"][uid] = parts;
-    else enc_["parts"].erase(uid);
+  // DA-39：声纹只留下时间线。不把句子归人，也不按重叠把一句拆开。
+  json tl = json::array();
+  for (auto& sg : segs) {
+    if (sg.endMs - sg.startMs < 200) continue;
+    int g = map.count(sg.speaker) ? map[sg.speaker] : 0;
+    if (g <= 0) continue;
+    tl.push_back({{"start", sg.startMs}, {"end", sg.endMs}, {"speaker", g}});
   }
-  // 3. 本地编号按首次出现重排（角色1、角色2…）
-  for (auto& u : utts_) if (u.value("kind", "speech") == "speech") roleLabel(u);
+  enc_["voiceTimeline"] = tl;
+  if (enc_.contains("parts")) {
+    std::vector<std::string> drop;
+    for (auto& [uid, parts] : enc_["parts"].items()) {
+      bool voice = false;
+      if (parts.is_array()) for (auto& pt : parts) if (pt.value("source", "") == "voice") voice = true;
+      if (voice) drop.push_back(uid);
+    }
+    for (auto& id : drop) enc_["parts"].erase(id);
+  }
+  int released = 0;
+  for (auto& p : pending_) if (p.needDiar) { p.needDiar = false; released++; }
+  std::vector<std::string> ids;
+  for (auto& p : pending_) ids.push_back(p.id);
+  for (auto& id : ids) trySendSegment(id);
+  // #region agent log
+  debug_log("engine.cpp:applyDiar", "voice timeline only",
+            json{{"segs", (int)segs.size()}, {"timeline", (int)tl.size()}, {"assignedSpeakers", 0}, {"pendingReleased", released}}, "H4");
+  // #endregion
 }
 
 // ---------------------------------------------------------------- 云端语音转文字（DA-34）
 // AI 赋能模式且配了语音转文字时，把这一句的录音送去云端；成功就显示云端文字，失败照用本地，不影响任何别的功能
 void Engine::cloudTranscribe(const json& u) {
   if (!gw_.sttReady()) return;
+  int64_t now = now_ms();
+  int64_t deadline = std::min(u.value("start", now), now) + kAsrLatencyMs;
+  if (deadline <= now) return;
   std::vector<int16_t> pcm;
   int rate = 16000;
   if (!ev_.clip(u.value("start", (int64_t)0) - 200, u.value("end", (int64_t)0) + 300, pcm, rate) || pcm.size() < 3200) return;
+  prepareAsrAudio(pcm, rate);  // 云端转写听处理过的声音，存证仍是原件（DA-35）
   auto wav = make_wav(pcm.data(), pcm.size(), rate);
   std::string uid = u["id"];
   std::string path = join_path(cfg_.value("cacheDir", join_path(cfg_.value("dataDir", "."), "cache")), "stt-" + uid + ".wav");
   if (!write_file(path, wav.data(), wav.size())) return;
   std::string encId = enc_["id"];
   int64_t ms = (int64_t)pcm.size() * 1000 / rate;
-  std::string err = gw_.request({{"target", "stt"}, {"file", path}, {"ms", ms}}, [this, uid, encId, path](int st, const std::string& body) {
+  int64_t timeout = deadline - now_ms();
+  if (timeout <= 0) { remove_file(path); return; }
+  std::string err = gw_.request({{"target", "stt"}, {"file", path}, {"ms", ms}, {"timeoutMs", timeout}}, [this, uid, encId, path, deadline](int st, const std::string& body) {
     remove_file(path);
     if (st < 200 || st >= 300) return;  // 回退本地：什么都不改
     json r = json::parse(body, nullptr, false);
-    std::string text = r.is_object() ? r.value("text", "") : "";
+    std::string text = r.contains("text") && r["text"].is_string() ? r["text"].get<std::string>() : "";
     if (text.empty()) return;
     std::lock_guard<std::recursive_mutex> g(mu_);
-    if (enc_["id"] != encId) return;
+    if (enc_["id"] != encId || now_ms() >= deadline) return;
     enc_["cloudText"][uid] = text;
     if (enc_.contains("parts") && enc_["parts"].contains(uid) && enc_["parts"][uid][0].value("source", "") != "content") {
       enc_["parts"].erase(uid);  // 拆段按新文字重算
@@ -2085,6 +2598,30 @@ void Engine::cloudTranscribe(const json& u) {
     emitSnapshot();
   });
   if (!err.empty()) remove_file(path);
+}
+
+void Engine::prepareAsrAudio(std::vector<int16_t>& pcm, int rate) {
+  if (pcm.empty()) return;
+  std::string denoise = "weak";
+  bool voice = true;
+  {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    json af = settings_.value("audioFront", json::object());
+    if (af.is_object()) {
+      denoise = af.value("denoise", "weak");
+      voice = af.value("voiceEnhance", true);
+    }
+  }
+  AudioFront once;
+  once.configure(denoise, voice);
+  once.process(pcm.data(), pcm.size(), rate);
+}
+
+void Engine::noteCmd(const std::string& method, int ms) {
+  std::lock_guard<std::mutex> g(perfMu_);
+  auto& v = cmdMs_[method];
+  v.push_back(ms);
+  if (v.size() > 80) v.erase(v.begin());
 }
 
 }  // namespace bei

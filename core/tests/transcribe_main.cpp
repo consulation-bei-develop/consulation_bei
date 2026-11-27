@@ -62,6 +62,12 @@ int main(int argc, char** argvA) {
   if (argc > 5) acfg["segmentationModel"] = argv[5];  // 给了分段模型就跑 DA-30 的声纹分离
   if (const char* ep = getenv("BEI_ENDPOINT")) acfg["endpointSilence"] = atof(ep);  // 断句停顿（秒），调参用
   call(c, "asr.load", acfg);
+  if (const char* fr = getenv("BEI_FRONT")) {
+    // DA-36：BEI_FRONT=off 关闭前端，weak/strong 选档，用来和不开前端对比
+    std::string v = fr;
+    json af = v == "off" ? json{{"denoise", "off"}, {"voiceEnhance", false}} : json{{"denoise", v}, {"voiceEnhance", true}};
+    call(c, "settings.set", {{"patch", {{"audioFront", af}}}});
+  }
   for (int i = 0; i < 600 && call(c, "snapshot")["data"]["asr"]["ready"] != true; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
   if (call(c, "snapshot")["data"]["asr"]["ready"] != true) { std::fprintf(stderr, "识别未就绪\n"); return 1; }
   std::vector<uint8_t> wav;

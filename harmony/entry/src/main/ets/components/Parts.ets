@@ -74,7 +74,10 @@ export struct TranscriptPane {
   @StorageLink('snap') snap: Snap | null = null;
   @StorageLink('partial') partial: string = '';
   @State menuFor: Utterance | null = null;
+  @State stickBottom: boolean = true;
   private scroller: Scroller = new Scroller();
+  private lastCount: number = -1;
+  private lastOffset: number = 0;
 
   build() {
     Column() {
@@ -88,10 +91,20 @@ export struct TranscriptPane {
       }
       .layoutWeight(1)
       .onAppear(() => this.scroller.scrollEdge(Edge.Bottom))
-      .onDidScroll(() => {})
+      .onDidScroll((offset: number, state: ScrollState) => {
+        if ((state === ScrollState.Scroll || state === ScrollState.Fling) && offset + 8 < this.lastOffset) this.stickBottom = false
+        this.lastOffset = offset
+      })
+      .onReachEnd(() => { this.stickBottom = true })
     }
     .backgroundColor(Tokens.surface).borderRadius(Tokens.radiusCard).padding(8)
     .bindSheet(this.menuFor !== null, this.menu(), { height: SheetSize.MEDIUM, onDisappear: () => { this.menuFor = null; } })
+  }
+
+  aboutToUpdate(): void {
+    const n = (this.snap?.utterances?.length ?? 0) + (this.partial.length > 0 ? 1 : 0)
+    if (this.lastCount >= 0 && n !== this.lastCount && this.stickBottom) this.scroller.scrollEdge(Edge.Bottom)
+    this.lastCount = n
   }
 
   @Builder
@@ -111,6 +124,7 @@ export struct TranscriptPane {
               Span(p.text).textBackgroundStyle({ color: p.bg.length > 0 ? p.bg : Color.Transparent, radius: 4 })
             })
           }.fontSize(16).fontColor(u.low ? Tokens.greyed : Tokens.label)
+          if (u.review === 'timeout') { Tag({ text: '待核', color: Tokens.greyed }) }
           if (u.low) { Tag({ text: '听不清', color: Tokens.greyed }) }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       }
@@ -228,6 +242,9 @@ export struct BubblePane {
         if (!(this.snap?.coloringActive ?? false)) {
           ListItem() { Text('关键词超过 3 个后开始上色').fontSize(12).fontColor(Tokens.secondaryLabel) }
         }
+        if ((this.snap?.mode.active ?? false) && this.list('suspect').length + this.list('exam').length + this.list('other').length === 0) {
+          ListItem() { this.standby() } // UI-84：没有待处理气泡时留“待命中”
+        }
         ForEach(this.list('suspect').concat(this.list('exam')).concat(this.list('other')), (b: Bubble) => {
           ListItem() { this.chip(b) }
         }, (b: Bubble) => `${b.id}-${b.green}-${b.orange}-${b.grey}-${b.status}`)
@@ -245,26 +262,62 @@ export struct BubblePane {
     }.backgroundColor(Tokens.surface).borderRadius(Tokens.radiusCard).padding(8)
   }
 
+  // UI-84、UI-85：两行式气泡；级别只靠颜色，级数放大成同色相底纹；右上角保留色弱图标
+  line2(b: Bubble): string {
+    let t = '';
+    if (b.status === 'accepted') t = `已加入病历 · ${SECTION_NAMES[b.section ?? ''] ?? ''}`;
+    else if (b.kind === 'exam') t = (b.basis ?? '').length > 0 ? `依据：${b.basis}` : '建议完善';
+    else if (b.kind === 'suspect') t = (b.basis ?? '').length > 0 ? `支撑：${b.basis}` : '点选后推出检查建议';
+    else if (b.orange > 0 && b.conflictsWith.length > 0) {
+      const other = (this.snap?.bubbles ?? []).find((x: Bubble) => x.id === b.conflictsWith[0].id);
+      t = `与“${other?.text ?? ''}”说法不一`;
+    } else t = SECTION_NAMES[b.section ?? ''] ?? '';
+    return b.mustExclude ? `治疗前须排除 · ${t}` : t;
+  }
+
+  digitColor(hex: string, n: number): string {
+    const v = parseInt(hex.substring(1), 16);
+    const k = n >= 8 ? 0.22 : -0.16;
+    const ch = (c: number): number => Math.round(k > 0 ? c + (255 - c) * k : c * (1 + k));
+    const r = ch((v >> 16) & 255), g = ch((v >> 8) & 255), bl = ch(v & 255);
+    return '#' + ((1 << 24) + (r << 16) + (g << 8) + bl).toString(16).substring(1);
+  }
+
   @Builder
   chip(b: Bubble) {
-    Row() {
-      Column({ space: 2 }) {
-        Text((b.kind === 'suspect' ? '◇ ' : b.kind === 'exam' ? '⚗ ' : b.kind === 'manual' ? '✎ ' : '') + b.text)
-          .fontSize(15).fontColor(b.grey ? Tokens.secondaryLabel : Tokens.label)
-          .fontWeight(b.kind === 'suspect' ? FontWeight.Medium : FontWeight.Normal)
-        Row({ space: 4 }) {
-          if (b.green > 0) { Tag({ text: `◆绿${b.green}`, color: b.grey ? Tokens.greyed : '#1E8536' }) }
-          if (b.orange > 0) { Tag({ text: `⚠橘${b.orange}`, color: b.grey ? Tokens.greyed : '#B34700' }) }
-          if (b.mustExclude) { Tag({ text: '治疗前须排除', color: Tokens.danger }) }
-          if (b.status === 'accepted') { Tag({ text: '已加入', color: Tokens.newSave }) }
-        }
-      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      if (b.status !== 'accepted') {
-        Text('✕').fontSize(14).fontColor(Tokens.secondaryLabel).padding(6)
-          .onClick(() => Core.send('bubble.reject', { 'id': b.id } as Record<string, string>))
+    Stack({ alignContent: Alignment.End }) {
+      if (!b.grey && b.kind !== 'suspect' && b.kind !== 'exam' && (b.green > 0 || b.orange > 0)) {
+        Row() {
+          if (b.green > 0 && b.orange > 0) {
+            Text(`${b.green}`).fontSize(54).fontWeight(FontWeight.Bold).fontColor(this.digitColor(Tokens.green[b.green], b.green))
+              .layoutWeight(1).textAlign(TextAlign.End)
+          }
+          Text(`${b.orange > 0 ? b.orange : b.green}`).fontSize(54).fontWeight(FontWeight.Bold)
+            .fontColor(b.orange > 0 ? this.digitColor(Tokens.orange[b.orange], b.orange) : this.digitColor(Tokens.green[b.green], b.green))
+            .layoutWeight(1).textAlign(TextAlign.End)
+        }.width('100%').padding({ right: 4 })
       }
+      Row() {
+        Column({ space: 2 }) {
+          Text((b.kind === 'suspect' ? '◇ ' : b.kind === 'exam' ? '⚗ ' : b.kind === 'manual' ? '✎ ' : '') + b.text)
+            .fontSize(15).fontWeight(FontWeight.Medium).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor(b.grey ? Tokens.secondaryLabel : (Math.max(b.green, b.orange) >= 8 ? '#FFFFFF' : (b.kind === 'suspect' ? Tokens.accentAi : Tokens.label)))
+          Text(this.line2(b)).fontSize(12).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor(!b.grey && Math.max(b.green, b.orange) >= 8 ? '#D9FFFFFF' : Tokens.secondaryLabel)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Column() {
+          Row({ space: 2 }) {
+            if (b.orange > 0) { Text('⚠').fontSize(11).fontColor(b.grey ? Tokens.greyed : '#B34700') }
+            else if (b.green > 0) { Text('◆').fontSize(11).fontColor(b.grey ? Tokens.greyed : '#1E8536') }
+            if (b.status !== 'accepted') {
+              Text('✕').fontSize(13).fontColor(Tokens.secondaryLabel).padding(4)
+                .onClick(() => Core.send('bubble.reject', { 'id': b.id } as Record<string, string>))
+            }
+          }
+        }.height('100%').justifyContent(FlexAlign.Start).margin({ right: 30 })
+      }.width('100%').height('100%').padding({ left: 10, top: 6 })
     }
-    .width('100%').padding(10).borderRadius(Tokens.radiusBubble)
+    .width('100%').height(58).clip(true).borderRadius(Tokens.radiusBubble)
     .border(b.kind === 'suspect' ? { width: 1.5, color: Tokens.accentAi, style: BorderStyle.Dashed } : { width: 0 })
     .linearGradient({
       angle: 90,
@@ -281,6 +334,15 @@ export struct BubblePane {
         Core.send('bubble.accept', { 'id': b.id } as Record<string, string>);
       }
     })
+  }
+
+  @Builder
+  standby() {
+    Column({ space: 2 }) {
+      Text('待命中').fontSize(15).fontWeight(FontWeight.Medium).fontColor(Tokens.greyed)
+      Text('听到症状后在这里出现').fontSize(12).fontColor(Tokens.greyed)
+    }.width('100%').height(58).padding({ left: 10, top: 6 }).alignItems(HorizontalAlign.Start)
+    .borderRadius(Tokens.radiusBubble).border({ width: 1, color: Tokens.greyed, style: BorderStyle.Dashed })
   }
 
   fill(b: Bubble): string {

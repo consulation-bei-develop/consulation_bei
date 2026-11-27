@@ -1,5 +1,6 @@
 #include "asr.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -118,9 +119,9 @@ bool Asr::load(const json& cfg, std::string* err) {
   c.decoding_method = "greedy_search";
   c.enable_endpoint = 1;
   c.rule1_min_trailing_silence = 2.4f;
-  // 句尾停顿多久定稿（DA-1、DA-2）。医患一问一答的间隙常不到 1 秒，太长会把几个人的话并成一句（DA-28）
-  c.rule2_min_trailing_silence = cfg.value("endpointSilence", 0.5f);
-  c.rule3_min_utterance_length = 25.0f;
+  // DA-42 调整：短静音不再收口。端点阈值放到窗长之外，收口只由 2.25 秒窗和能量谷决定
+  c.rule2_min_trailing_silence = cfg.value("endpointSilence", 2.5f);
+  c.rule3_min_utterance_length = cfg.value("endpointMax", 2.5f);
   recognizer_ = api_->SherpaOnnxCreateOnlineRecognizer(&c);
   if (!recognizer_) {
     lastError_ = "模型加载失败，请检查模型文件";
@@ -227,30 +228,105 @@ void Asr::decodeChunk(const std::vector<float>& f, int64_t startMs) {
   const SherpaOnnxOnlineRecognizerResult* r = api_->SherpaOnnxGetOnlineStreamResult(rec, st);
   std::string text = (r && r->text) ? r->text : "";
   if (r) api_->SherpaOnnxDestroyOnlineRecognizerResult(r);
-  if (!text.empty()) {
-    if (uttStartMs_ < 0) uttStartMs_ = startMs;
+  double e = 0;
+  for (float x : f) e += (double)x * (double)x;
+  float rms = std::sqrt((float)(e / std::max<size_t>(1, f.size())));
+  bool speech = rms > 0.02f || !text.empty();
+  if (uttStartMs_ < 0) {
+    preroll_.insert(preroll_.end(), f.begin(), f.end());
+    size_t maxPre = 16000 * 200 / 1000;
+    if (preroll_.size() > maxPre) preroll_.erase(preroll_.begin(), preroll_.begin() + (long)(preroll_.size() - maxPre));
+    if (!speech) {
+      if (api_->SherpaOnnxOnlineStreamIsEndpoint(rec, st)) {
+        api_->SherpaOnnxOnlineStreamReset(rec, st);
+        partial_.clear();
+        if (onPartial_) onPartial_("");
+      }
+      return;
+    }
+    size_t pre = preroll_.size() - f.size();
+    uttStartMs_ = startMs - (int64_t)pre * 1000 / 16000;
+    uttPcm_ = preroll_;
+    preroll_.clear();
+    peakRms_ = rms;
+  } else {
     uttPcm_.insert(uttPcm_.end(), f.begin(), f.end());
-    if (uttPcm_.size() > 16000 * 30) uttPcm_.erase(uttPcm_.begin(), uttPcm_.begin() + (long)(uttPcm_.size() - 16000 * 30));
-    if (text != partial_) { partial_ = text; if (onPartial_) onPartial_(text); }
+    if (rms > peakRms_) peakRms_ = rms;
   }
-  if (api_->SherpaOnnxOnlineStreamIsEndpoint(rec, st)) finishUtterance(lastMs_);
+  if (!text.empty() && text != partial_) {
+    partial_ = std::move(text);
+    if (onPartial_) onPartial_(partial_);
+  }
+  int lenMs = (int)(uttPcm_.size() * 1000 / 16000);
+  // DA-42 调整：开窗之后不再用 0.45 秒端点收口，只按 2.25 秒窗和能量谷收口
+  if (asrWindowShouldClose(lenMs, rms, peakRms_)) finishUtterance(lastMs_);
+}
+
+std::string Asr::recognize(const std::vector<int16_t>& pcm, int timeoutMs) {
+  if (!ready_) return "";
+  std::vector<float> f(pcm.size());
+  for (size_t i = 0; i < pcm.size(); i++) f[i] = pcm[i] / 32768.0f;
+  return rescore(f, now_ms() + timeoutMs);
+}
+
+std::string Asr::rescore(const std::vector<float>& pcm, int64_t deadlineMs) {
+  if (!api_ || !recognizer_ || pcm.empty() || !api_->SherpaOnnxCreateOnlineStream || !api_->SherpaOnnxOnlineStreamInputFinished)
+    return "";
+  if (now_ms() >= deadlineMs) return "";
+  auto rec = (const SherpaOnnxOnlineRecognizer*)recognizer_;
+  const SherpaOnnxOnlineStream* st = api_->SherpaOnnxCreateOnlineStream(rec);
+  if (!st) return "";
+  const int step = 16000;
+  auto decode = [&] {
+    while (now_ms() < deadlineMs && api_->SherpaOnnxIsOnlineStreamReady(rec, st)) api_->SherpaOnnxDecodeOnlineStream(rec, st);
+  };
+  for (size_t i = 0; i < pcm.size() && now_ms() < deadlineMs; i += (size_t)step) {
+    int n = (int)std::min(pcm.size() - i, (size_t)step);
+    api_->SherpaOnnxOnlineStreamAcceptWaveform(st, 16000, pcm.data() + i, n);
+    decode();
+  }
+  std::string text;
+  if (now_ms() < deadlineMs) {
+    api_->SherpaOnnxOnlineStreamInputFinished(st);
+    decode();
+    if (now_ms() < deadlineMs) {
+      const auto* r = api_->SherpaOnnxGetOnlineStreamResult(rec, st);
+      if (r && r->text) text = r->text;
+      if (r) api_->SherpaOnnxDestroyOnlineRecognizerResult(r);
+    }
+  }
+  api_->SherpaOnnxDestroyOnlineStream(st);
+  return text;
 }
 
 void Asr::finishUtterance(int64_t endMs) {
   auto rec = (const SherpaOnnxOnlineRecognizer*)recognizer_;
   auto st = (const SherpaOnnxOnlineStream*)stream_;
-  std::string text = partial_;
+  int64_t started = now_ms();
+  int64_t budget = std::min(uttStartMs_ < 0 ? started : uttStartMs_, started) + 3000;
+  // 已有实时预览时，本地重识别最多再占 400 ms，把剩余的 3 秒留给首遍服务
+  int64_t deadline = partial_.empty() ? budget : std::min(budget, started + 400);
+  std::string pass2 = partial_.empty() ? "" : rescore(uttPcm_, deadline);
+  const std::string& text = pass2.empty() ? partial_ : pass2;
+  int pcmMs = (int)(uttPcm_.size() * 1000 / 16000);
+  // #region agent log
+  debug_log("asr.cpp:finishUtterance", "span closed",
+            json{{"pcmMs", pcmMs}, {"pass1Chars", (int)utf8_length(partial_)}, {"pass2Chars", (int)utf8_length(pass2)},
+                 {"outChars", (int)utf8_length(text)}, {"speaker", 0}, {"rescoreMs", now_ms() - started},
+                 {"audioEndMs", endMs}},
+            "H1");
+  // #endregion
   if (!text.empty() && onFinal_) {
     double dur = std::max(0.3, (endMs - uttStartMs_) / 1000.0);
-    // 置信度（DA-26）：该模型不给逐字概率，按“字数 / 时长”估计，过稀疏的判为听不清
     double rate = utf8_length(text) / dur;
     double conf = std::min(1.0, rate / 2.0);
-    int spk = assignSpeaker(uttPcm_);
-    onFinal_(text, uttStartMs_ < 0 ? endMs : uttStartMs_, endMs, spk, conf);
+    // DA-39：在线声纹聚类不再决定说话人
+    onFinal_(text, uttStartMs_ < 0 ? endMs : uttStartMs_, endMs, 0, conf);
   }
   api_->SherpaOnnxOnlineStreamReset(rec, st);
   partial_.clear();
   uttPcm_.clear();
+  peakRms_ = 0;
   uttStartMs_ = -1;
   if (onPartial_) onPartial_("");
 }

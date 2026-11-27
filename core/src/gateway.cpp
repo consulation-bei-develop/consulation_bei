@@ -47,10 +47,17 @@ json Gateway::visionSource() const {
   return {{"source", "none"}};
 }
 
+static bool sttConfigured(const json& api, const char* key) {
+  json st = api.value(key, json::object());
+  return !st.value("baseUrl", "").empty() && !st.value("apiKey", "").empty() && !st.value("model", "").empty();
+}
 bool Gateway::sttReady() const {
   std::lock_guard<std::mutex> g(mu_);
-  json st = api_.value("stt", json::object());
-  return open_ && !st.value("baseUrl", "").empty() && !st.value("apiKey", "").empty() && !st.value("model", "").empty();
+  return open_ && sttConfigured(api_, "stt");
+}
+bool Gateway::sttReviewReady() const {
+  std::lock_guard<std::mutex> g(mu_);
+  return open_ && sttConfigured(api_, "sttReview");
 }
 
 json Gateway::visionRoutes() const {
@@ -91,8 +98,8 @@ std::string Gateway::request(const json& spec, Done done) {
   std::unique_lock<std::mutex> lk(mu_);
   if (!open_) return "基础模式：AI 接口无效";
   std::string target = spec.value("target", "llm");
-  if (target == "stt") {  // DA-34：云端语音转文字，表单上传 file + model
-    json st = api_.value("stt", json::object());
+  if (target == "stt" || target == "stt-review") {  // DA-34、DA-42：表单上传 file + model
+    json st = api_.value(target == "stt-review" ? "sttReview" : "stt", json::object());
     std::string base = st.value("baseUrl", ""), key = st.value("apiKey", "");
     if (base.empty() || key.empty() || st.value("model", "").empty()) return "未配置语音转文字";
     while (!base.empty() && base.back() == '/') base.pop_back();

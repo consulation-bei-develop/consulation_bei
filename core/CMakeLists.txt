@@ -76,7 +76,7 @@ endif()
 # ---- 主干 ----
 add_library(bei_core STATIC
   src/util.cpp src/store.cpp src/evidence.cpp src/asr.cpp src/gateway.cpp
-  src/agent_host.cpp src/emr.cpp src/calc.cpp src/engine.cpp src/bei_core.cpp src/diarize.cpp)
+  src/agent_host.cpp src/emr.cpp src/calc.cpp src/engine.cpp src/bei_core.cpp src/diarize.cpp src/audio_front.cpp)
 target_include_directories(bei_core PUBLIC api PRIVATE src
   "${nlohmann_json_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/sherpa-onnx/include")

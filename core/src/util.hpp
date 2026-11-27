@@ -34,6 +34,12 @@ std::u32string utf8_to_u32(const std::string& s);
 std::string u32_to_utf8(const std::u32string& s);
 size_t utf8_length(const std::string& s);
 bool is_cjk(char32_t c);
+// DA-42：识别窗。2250 ms 必须收口；最后 224 ms 里出现能量谷可以提前收口
+bool asrWindowShouldClose(int lengthMs, float recentRms, float peakRms);
+// DA-43：从一句转写里按字面抽出可点选的临床候选。问句和听不清返回空
+std::vector<std::string> literalKeywords(const std::string& text);
+// 调试会话日志（只记数量，不记转录原文）
+void debug_log(const char* location, const char* message, const json& data, const char* hypothesisId);
 
 // 去标识化：证件号、手机号、座机、姓名提示语后的姓名、住址提示语后的地址（AG-10、AG-18）
 std::string deidentify(const std::string& text, int* replaced = nullptr);

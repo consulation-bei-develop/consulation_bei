@@ -1,6 +1,17 @@
 package com.consulationbei.app.ui
 
 import android.Manifest
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.rememberInfiniteTransition
+import kotlinx.coroutines.withTimeoutOrNull
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.ui.input.pointer.pointerInput
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -302,7 +313,7 @@ private fun Banners(s: Snap, onRetry: () -> Unit) {
     }
 }
 
-/** 底栏（UI-24、UI-64）：左侧相机按钮；AI 赋能关闭时输入一律当关键词，开启时由 AI 判断，“/”开头强制当指令。 */
+/** 底栏（UI-82、UI-64）：基础模式不能打字；AI 可用时输入当指令，一个词由 AI 收成关键词。图片按钮始终可用。 */
 @Composable
 private fun InputBar(s: Snap, focusSection: String) {
     val ctx = LocalContext.current
@@ -322,9 +333,57 @@ private fun InputBar(s: Snap, focusSection: String) {
             Images.importUri(ctx, uri)?.let { Core.send("image.add", JSONObject().put("path", it.absolutePath).put("source", "gallery")) }
         }
     }
+    val canType = s.aiActive && s.apiHasKey
+    val hint = when {
+        canType -> "指挥AI工作"
+        s.aiEnabled && !s.apiHasKey && s.modeState != "degraded" -> "先配置 API"
+        else -> "开启 AI 赋能后可用"
+    }
+    // UI-83：长按输入框或发送键直接说话，松开发送，上滑取消
+    var voice by remember { mutableStateOf(false) }
+    var voiceCancel by remember { mutableStateOf(false) }
+    var voiceToken by remember { mutableStateOf(0) }
+    fun voiceStart() {
+        if (!canType) { Core.toasts.tryEmit(com.consulationbei.app.core.Toast(hint)); return }
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            Core.toasts.tryEmit(com.consulationbei.app.core.Toast("需要麦克风权限才能语音输入")); return
+        }
+        val token = voiceToken + 1
+        voiceToken = token
+        voice = true
+        voiceCancel = false
+        Core.send("voice.begin") { r ->
+            if (!r.optBoolean("ok")) voice = false
+            else if (r.optBoolean("needCapture") && voice && voiceToken == token) com.consulationbei.app.platform.VoiceCapture.start()
+        }
+    }
+    fun voiceStop() {
+        if (!voice) return
+        voice = false
+        com.consulationbei.app.platform.VoiceCapture.stop()
+        Core.send("voice.end", JSONObject().put("cancel", voiceCancel))
+    }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val voiceGesture = Modifier.pointerInput(canType) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) { waitForUpOrCancellation(PointerEventPass.Initial) }
+            if (up != null) return@awaitEachGesture
+            voiceStart()
+            val limit = with(density) { 80.dp.toPx() }
+            while (true) {
+                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                ch.consume()
+                voiceCancel = down.position.y - ch.position.y > limit
+                if (!ch.pressed) break
+            }
+            voiceStop()
+        }
+    }
     fun submit() {
         val t = text.trim()
-        if (t.isEmpty()) return
+        if (!canType || t.isEmpty()) return
         Core.send("input.submit", JSONObject().put("text", t).put("focusSection", focusSection))
         text = ""
     }
@@ -339,6 +398,18 @@ private fun InputBar(s: Snap, focusSection: String) {
                 SmallButton("从相册选") { pick = false; gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
             }
         }
+        AnimatedVisibility(voice) {
+            val wave by rememberInfiniteTransition(label = "wave").animateFloat(0f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "w")
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(36.dp)) {
+                    repeat(24) { k ->
+                        val h = 6f + 26f * kotlin.math.abs(kotlin.math.sin(k * 0.7f + wave * 3.1f))
+                        Box(Modifier.width(4.dp).height(h.dp).background(if (voiceCancel) Tokens.danger else Tokens.accentAi, RoundedCornerShape(2.dp)))
+                    }
+                }
+                Txt(if (voiceCancel) "松开取消" else "松开发送，上滑取消", size = 13, color = if (voiceCancel) Tokens.danger else Tokens.secondaryLabel)
+            }
+        }
         val last = s.instructions.lastOrNull()
         if (last != null && last.status != "keyword" && last.reply.isNotEmpty() || last?.status == "pending")
             Txt(if (last.status == "pending") "AI 判断中：${last.text}" else "AI：${last.reply}", size = 13,
@@ -346,23 +417,26 @@ private fun InputBar(s: Snap, focusSection: String) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             SmallButton("图片", tinted = false) { pick = !pick }
             Box(
-                Modifier.weight(1f).background(Tokens.background, RoundedCornerShape(18.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
+                Modifier.weight(1f).then(voiceGesture)
+                    .background(if (voice) Tokens.accentAi else Tokens.background, RoundedCornerShape(18.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
-                if (text.isEmpty()) Txt(
-                    when {
-                        focusSection.isNotEmpty() && !s.aiActive -> "补充到“${sectionNames[focusSection] ?: ""}”"
-                        s.aiActive -> "输入关键词或对 AI 的指令（“/”开头为指令）"
-                        else -> "输入关键词（直接加入病历）"
-                    }, size = 15, color = Tokens.secondaryLabel, maxLines = 1,
-                )
+                if (voice) Txt(if (voiceCancel) "松开 取消" else "松开 发送", size = 15, bold = true, color = Color.White, maxLines = 1,
+                    modifier = Modifier.align(Alignment.Center))
+                else if (text.isEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Txt(hint, size = 15, color = Tokens.secondaryLabel, maxLines = 1)
+                    if (canType) Txt("按住向AI口述指令", size = 13, color = Tokens.secondaryLabel, maxLines = 1,
+                        modifier = Modifier.padding(start = 8.dp))
+                }
                 BasicTextField(
-                    text, { text = it }, Modifier.fillMaxWidth(), singleLine = true,
-                    textStyle = TextStyle(fontSize = 16.sp, color = Tokens.label), cursorBrush = SolidColor(Tokens.accent),
+                    text, { if (canType) text = it }, Modifier.fillMaxWidth(), enabled = canType, singleLine = true,
+                    textStyle = TextStyle(fontSize = 16.sp, color = if (canType) Tokens.label else Tokens.secondaryLabel),
+                    cursorBrush = SolidColor(Tokens.accent),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send), keyboardActions = KeyboardActions(onSend = { submit() }),
                 )
             }
-            Box(Modifier.size(44.dp).clickable { submit() }, contentAlignment = Alignment.Center) {
-                CupertinoIcon(Icons.Default.Send, contentDescription = "发送", tint = CupertinoTheme.colorScheme.accent)
+            Box(Modifier.size(44.dp).then(voiceGesture).clickable { submit() }, contentAlignment = Alignment.Center) {
+                CupertinoIcon(Icons.Default.Send, contentDescription = "发送",
+                    tint = if (canType) CupertinoTheme.colorScheme.accent else Tokens.secondaryLabel)
             }
         }
     }

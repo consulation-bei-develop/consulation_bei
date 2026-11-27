@@ -4,5 +4,7 @@
 
 namespace bei::calc {
 json list();                                     // 计算器定义（界面按定义渲染表单）
-json compute(const std::string& id, const json& inputs);  // {ok, score, level, text}
+json compute(const std::string& id, const json& inputs);  // {ok, score, level, text, source}
+// CG-51：检验指标参考区间，数值带标准编号。item 可写中文名或缩写（血钾 / 钾 / K）
+json refLookup(const std::string& item, double value, const std::string& sex, int age);
 }

@@ -14,6 +14,8 @@ import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -87,6 +89,10 @@ class RecordingService : Service() {
                     continue
                 }
                 runCatching { rec.startRecording() }
+                // DA-36：系统降噪/增益只作调试对比，默认关，避免和主干的音频前端叠两次
+                val snap = Core.snapshot.value
+                if (snap?.systemNs == true) runCatching { NoiseSuppressor.create(rec.audioSessionId)?.enabled = true }
+                if (snap?.systemAgc == true) runCatching { AutomaticGainControl.create(rec.audioSessionId)?.enabled = true }
                 if (failures > 0) { failures = 0; alert(null) }
                 restartRequested = false
                 while (running && !restartRequested) {

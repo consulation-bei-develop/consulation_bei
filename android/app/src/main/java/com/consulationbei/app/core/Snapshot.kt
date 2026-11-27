@@ -12,6 +12,7 @@ data class Utterance(
     val highlights: List<Highlight>,
     val uid: String = id, val part: Boolean = false, // DA-30：一句话拆成几段时，各段共用原句 uid
     val cloud: Boolean = false, // DA-34：显示的是云端转写
+    val review: String = "", // DA-42：draft / review / timeout
 )
 
 data class ConflictRef(val id: String, val conflictId: String, val level: Int, val reason: String)
@@ -50,6 +51,7 @@ data class Snap(
     val splitSuggestion: JSONObject?, val lastSplit: JSONObject?, val busy: Set<String>,
     val visionWarned: Boolean, val devTools: Boolean, val autoSplit: Boolean, val documents: List<Doc>,
     val instructions: List<Instruction>,
+    val apiHasKey: Boolean, val denoise: String, val voiceEnhance: Boolean, val systemNs: Boolean, val systemAgc: Boolean,
 ) {
     fun bubble(id: String) = bubbles.firstOrNull { it.id == id }
 
@@ -104,6 +106,7 @@ data class Snap(
                             Highlight(it.optString("quote"), it.optString("bubbleId"), it.optInt("green"), it.optInt("orange"), it.optBoolean("grey"))
                         },
                         u.optString("uid", u.optString("id")), u.optBoolean("part"), u.optString("src") == "cloud",
+                        u.optString("review"),
                     )
                 },
                 coloringActive = o.optBoolean("coloringActive"),
@@ -164,6 +167,11 @@ data class Snap(
                 instructions = o.optJSONArray("instructionLog").objs().map {
                     Instruction(it.optString("text"), it.optString("status"), it.optString("reply"))
                 },
+                apiHasKey = mode.optBoolean("hasKey"),
+                denoise = settings.optString("denoise", "weak"),
+                voiceEnhance = settings.optBoolean("voiceEnhance", true),
+                systemNs = settings.optBoolean("systemNs"),
+                systemAgc = settings.optBoolean("systemAgc"),
             )
         }
     }

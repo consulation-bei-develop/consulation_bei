@@ -99,6 +99,9 @@ struct Index {
   @State sttBase: string = '';
   @State sttModel: string = '';
   @State sttKey: string = '';
+  @State reviewBase: string = '';
+  @State reviewModel: string = '';
+  @State reviewKey: string = '';
   private webController: WebviewController = new WebviewController();
   private aiDialog: CustomDialogController = new CustomDialogController({
     builder: AiWarningDialog({ onConfirm: (t: string) => {
@@ -317,7 +320,26 @@ struct Index {
     }.width('100%').padding({ left: 12, right: 12, top: 4 })
   }
 
-  // 底栏（UI-24、UI-64）
+  // 底栏（UI-82、UI-64）：基础模式不能打字；图片按钮保留
+  private canType(): boolean {
+    const m = this.snap?.mode;
+    return m?.active === true && m?.hasKey === true;
+  }
+
+  @State voice: boolean = false;
+  @State voiceCancel: boolean = false;
+  private voiceUsed: boolean = false;
+  private voiceOwnMic: boolean = false;
+  private voiceDownY: number = 0;
+  private voiceTimer: number = -1;
+
+  private inputHint(): string {
+    const m = this.snap?.mode;
+    if (this.canType()) return '指挥AI工作  按住向AI口述指令';
+    if (m?.aiEnabled === true && m?.hasKey === false && m?.degraded !== true) return '先配置 API';
+    return '开启 AI 赋能后可用';
+  }
+
   @Builder
   inputBar() {
     Row({ space: 8 }) {
@@ -325,20 +347,56 @@ struct Index {
         { value: '拍照', action: () => this.addImage(true) },
         { value: '从相册选', action: () => this.addImage(false) }
       ])
-      TextInput({
-        text: this.input,
-        placeholder: this.snap?.mode.active ? '输入关键词或对 AI 的指令（“/”开头为指令）' : '输入关键词（直接加入病历）'
-      })
-        .layoutWeight(1).enterKeyType(EnterKeyType.Send)
-        .onChange((v: string) => { this.input = v; })
+      TextInput({ text: this.input, placeholder: this.inputHint() })
+        .layoutWeight(1).enterKeyType(EnterKeyType.Send).enabled(this.canType())
+        .onChange((v: string) => { if (this.canType()) this.input = v; })
         .onSubmit(() => this.submit())
-      Text('发送').fontColor(Tokens.accent).padding(8).onClick(() => this.submit())
+      Text(this.voice ? (this.voiceCancel ? '松开取消' : '松开发送') : '发送')
+        .fontColor(this.voice ? '#FFFFFF' : (this.canType() ? Tokens.accent : Tokens.secondaryLabel))
+        .backgroundColor(this.voice ? (this.voiceCancel ? Tokens.danger : Tokens.accentAi) : Color.Transparent)
+        .borderRadius(14).padding(8)
+        .onClick(() => { if (!this.voiceUsed) this.submit(); this.voiceUsed = false; })
+        .onTouch((e: TouchEvent) => this.voiceTouch(e))
     }.width('100%').padding(8).backgroundColor(Tokens.surface)
+  }
+
+  // UI-83：长按“发送”直接说话，松开发送，上滑取消
+  voiceTouch(e: TouchEvent) {
+    const y = e.touches.length > 0 ? e.touches[0].y : 0;
+    if (e.type === TouchType.Down) {
+      this.voiceDownY = y;
+      this.voiceUsed = false;
+      this.voiceTimer = setTimeout(() => this.voiceStart(), 500);
+    } else if (e.type === TouchType.Move) {
+      if (this.voice) this.voiceCancel = this.voiceDownY - y > 80;
+    } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
+      clearTimeout(this.voiceTimer);
+      if (this.voice) this.voiceStop();
+    }
+  }
+
+  async voiceStart() {
+    if (!this.canType()) { Core.toast(this.inputHint()); return; }
+    if (!this.ctx || !(await Recorder.ensurePermission(this.ctx))) { Core.toast('需要麦克风权限才能语音输入'); return; }
+    const r = Core.send('voice.begin');
+    if (!r.ok) return;
+    this.voice = true;
+    this.voiceUsed = true;
+    this.voiceCancel = false;
+    this.voiceOwnMic = r.needCapture === true;
+    if (this.voiceOwnMic) await Recorder.start(this.ctx);
+  }
+
+  async voiceStop() {
+    this.voice = false;
+    if (this.voiceOwnMic && this.ctx) await Recorder.stop(this.ctx);
+    this.voiceOwnMic = false;
+    Core.send('voice.end', { 'cancel': this.voiceCancel } as Record<string, boolean>);
   }
 
   submit() {
     const t = this.input.trim();
-    if (t.length === 0) return;
+    if (!this.canType() || t.length === 0) return;
     Core.send('input.submit', { 'text': t, 'focusSection': this.view === 'emr' ? this.focusSection : '' } as Record<string, string>);
     this.input = '';
   }
@@ -366,6 +424,9 @@ struct Index {
     this.sttBase = data?.api?.stt?.baseUrl ?? '';
     this.sttModel = data?.api?.stt?.model ?? '';
     this.sttKey = '';
+    this.reviewBase = data?.api?.sttReview?.baseUrl ?? '';
+    this.reviewModel = data?.api?.sttReview?.model ?? '';
+    this.reviewKey = '';
     this.menuPage = 'api';
   }
 
@@ -380,6 +441,10 @@ struct Index {
       TextInput({ text: this.sttBase, placeholder: '服务地址，如 https://api.siliconflow.cn/v1' }).onChange((v: string) => { this.sttBase = v; })
       TextInput({ text: this.sttKey, placeholder: '密钥（留空不修改）' }).type(InputType.Password).onChange((v: string) => { this.sttKey = v; })
       TextInput({ text: this.sttModel, placeholder: '模型，如 FunAudioLLM/SenseVoiceSmall' }).onChange((v: string) => { this.sttModel = v; })
+      Text('复核转写（8 秒内回填同一句，留空则不复核）').fontSize(14).fontWeight(FontWeight.Medium)
+      TextInput({ text: this.reviewBase, placeholder: '复核服务地址' }).onChange((v: string) => { this.reviewBase = v; })
+      TextInput({ text: this.reviewKey, placeholder: '复核密钥（留空不修改）' }).type(InputType.Password).onChange((v: string) => { this.reviewKey = v; })
+      TextInput({ text: this.reviewModel, placeholder: '复核模型' }).onChange((v: string) => { this.reviewModel = v; })
       Text('视觉桥识图通道（主模型只认文字时用它读图，AG-46）').fontSize(14).fontWeight(FontWeight.Medium)
       TextInput({ text: this.visionBase, placeholder: '识图服务地址' }).onChange((v: string) => { this.visionBase = v; })
       TextInput({ text: this.visionModel, placeholder: '识图模型' }).onChange((v: string) => { this.visionModel = v; })
@@ -389,7 +454,8 @@ struct Index {
           'apiKey': this.visionKey.trim(), 'useMainKey': true };
         const vision: Record<string, Object> = { 'routes': this.visionBase.trim().length > 0 ? [route] : [] };
         const stt: Record<string, string> = { 'baseUrl': this.sttBase.trim(), 'model': this.sttModel.trim(), 'apiKey': this.sttKey.trim() };
-        const api: Record<string, Object> = { 'baseUrl': this.apiBase.trim(), 'apiKey': this.apiKey.trim(), 'model': this.apiModel.trim(), 'vision': vision, 'stt': stt };
+        const sttReview: Record<string, string> = { 'baseUrl': this.reviewBase.trim(), 'model': this.reviewModel.trim(), 'apiKey': this.reviewKey.trim() };
+        const api: Record<string, Object> = { 'baseUrl': this.apiBase.trim(), 'apiKey': this.apiKey.trim(), 'model': this.apiModel.trim(), 'vision': vision, 'stt': stt, 'sttReview': sttReview };
         const patch: Record<string, Object> = { 'api': api };
         Core.send('settings.set', { 'patch': patch } as Record<string, Object>);
         this.menuPage = 'root';
@@ -496,6 +562,6 @@ interface RecordItem { id: string; seq: number; startedAt: number; brief?: Recor
 interface RouteView { baseUrl?: string; model?: string }
 interface VisionView { routes?: RouteView[] }
 interface SttView { baseUrl?: string; model?: string }
-interface ApiView { baseUrl?: string; model?: string; vision?: VisionView; stt?: SttView }
+interface ApiView { baseUrl?: string; model?: string; vision?: VisionView; stt?: SttView; sttReview?: SttView }
 interface SettingsView { api?: ApiView }
 interface VerifyView { ok: boolean; segments: number; badSegments?: number[] }

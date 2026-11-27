@@ -181,6 +181,10 @@ private fun ApiPage(onClose: () -> Unit) {
     var sttKey by remember { mutableStateOf("") }
     var sttModel by remember { mutableStateOf("") }
     var sttHasKey by remember { mutableStateOf(false) }
+    var reviewBase by remember { mutableStateOf("") }
+    var reviewKey by remember { mutableStateOf("") }
+    var reviewModel by remember { mutableStateOf("") }
+    var reviewHasKey by remember { mutableStateOf(false) }
     val routes = remember { androidx.compose.runtime.mutableStateListOf<RouteEdit>() }
     LaunchedEffect(Unit) {
         Core.send("settings.get") { r ->
@@ -188,6 +192,7 @@ private fun ApiPage(onClose: () -> Unit) {
             base = a.optString("baseUrl"); model = a.optString("model"); fast = a.optString("fastModel")
             vision = a.optBoolean("modelVision"); limit = a.optInt("hourlyLimit", 600).toString(); hasKey = a.optBoolean("hasKey")
             a.optJSONObject("stt")?.let { t -> sttBase = t.optString("baseUrl"); sttModel = t.optString("model"); sttHasKey = t.optBoolean("hasKey") }
+            a.optJSONObject("sttReview")?.let { t -> reviewBase = t.optString("baseUrl"); reviewModel = t.optString("model"); reviewHasKey = t.optBoolean("hasKey") }
             routes.clear()
             val rs = a.optJSONObject("vision")?.optJSONArray("routes") ?: JSONArray()
             for (i in 0 until rs.length()) {
@@ -207,6 +212,7 @@ private fun ApiPage(onClose: () -> Unit) {
                 .put("fastModel", fast.trim()).put("modelVision", vision).put("hourlyLimit", limit.toIntOrNull() ?: 600)
                 .put("vision", JSONObject().put("routes", rs))
                 .put("stt", JSONObject().put("baseUrl", sttBase.trim()).put("model", sttModel.trim()).put("apiKey", sttKey.trim()))
+                .put("sttReview", JSONObject().put("baseUrl", reviewBase.trim()).put("model", reviewModel.trim()).put("apiKey", reviewKey.trim()))
             Core.send("settings.set", JSONObject().put("patch", JSONObject().put("api", api))) { if (it.optBoolean("ok")) onClose() }
         }
     }) {
@@ -226,6 +232,11 @@ private fun ApiPage(onClose: () -> Unit) {
         Field(sttBase, { sttBase = it }, hint = "服务地址，如 https://api.siliconflow.cn/v1")
         Field(sttKey, { sttKey = it }, hint = if (sttHasKey) "密钥已保存（留空不修改）" else "密钥")
         Field(sttModel, { sttModel = it }, hint = "模型，如 FunAudioLLM/SenseVoiceSmall")
+        Txt("复核转写（同一句在 8 秒内用第二套模型回填；留空则只用上面这一套）", bold = true, size = 14)
+        Txt("建议首遍用 SenseVoice 粤语增强，复核用 FireRedASR2。地址只填你自己的服务，不要填本机临时端口。", size = 12, color = Tokens.secondaryLabel)
+        Field(reviewBase, { reviewBase = it }, hint = "复核服务地址")
+        Field(reviewKey, { reviewKey = it }, hint = if (reviewHasKey) "密钥已保存（留空不修改）" else "复核密钥")
+        Field(reviewModel, { reviewModel = it }, hint = "复核模型")
         Txt("视觉桥识图通道（主模型只认文字时，由它把图片读成文字证据）", bold = true, size = 14)
         Txt("按顺序尝试：密钥失效或限流换下一把密钥，其他失败换下一条通道。同一通道可填多把密钥，用逗号隔开。", size = 12, color = Tokens.secondaryLabel)
         routes.forEachIndexed { i, r ->
@@ -250,9 +261,14 @@ private fun ApiPage(onClose: () -> Unit) {
 
 @Composable
 private fun SettingsPage(s: Snap, onClose: () -> Unit) {
+    val ctx = LocalContext.current
     var engine by remember { mutableStateOf("bing") }
     var dev by remember { mutableStateOf(s.devTools) }
     var autoSplit by remember { mutableStateOf(s.autoSplit) }
+    var denoise by remember { mutableStateOf(s.denoise) }
+    var voice by remember { mutableStateOf(s.voiceEnhance) }
+    var systemNs by remember { mutableStateOf(s.systemNs) }
+    var systemAgc by remember { mutableStateOf(s.systemAgc) }
     var inject by remember { mutableStateOf("") }
     var speaker by remember { mutableStateOf("1") }
     LaunchedEffect(Unit) { Core.send("settings.get") { engine = it.optJSONObject("data")?.optString("searchEngine") ?: "bing" } }
@@ -267,6 +283,39 @@ private fun SettingsPage(s: Snap, onClose: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Txt("自动分病患（AI 赋能）", modifier = Modifier.weight(1f))
             CupertinoSwitch(autoSplit, { autoSplit = it; save(JSONObject().put("autoSplit", it)) })
+        }
+        Txt("降噪（只用于识别，录音原件不变）", bold = true, size = 14)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("strong" to "强", "weak" to "弱", "off" to "关").forEach { (id, n) ->
+                Choice(n, denoise == id) {
+                    denoise = id
+                    save(JSONObject().put("audioFront", JSONObject().put("denoise", id)))
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Txt("人声增强", modifier = Modifier.weight(1f))
+            CupertinoSwitch(voice, {
+                voice = it
+                save(JSONObject().put("audioFront", JSONObject().put("voiceEnhance", it)))
+            })
+        }
+        Txt("系统自带处理（调试对比，默认关，避免和上面叠两次）", size = 13, color = Tokens.secondaryLabel)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Txt("系统降噪", modifier = Modifier.weight(1f))
+            CupertinoSwitch(systemNs, {
+                systemNs = it
+                save(JSONObject().put("audioFront", JSONObject().put("systemNs", it)))
+                if (s.recordingOn) com.consulationbei.app.platform.RecordingService.restart(ctx)
+            })
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Txt("系统增益", modifier = Modifier.weight(1f))
+            CupertinoSwitch(systemAgc, {
+                systemAgc = it
+                save(JSONObject().put("audioFront", JSONObject().put("systemAgc", it)))
+                if (s.recordingOn) com.consulationbei.app.platform.RecordingService.restart(ctx)
+            })
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Txt("开发者选项", modifier = Modifier.weight(1f))
